@@ -125,6 +125,14 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) { const asset = await env.ASSETS.fetch(request); const headers = new Headers(asset.headers); headers.set('X-Content-Type-Options', 'nosniff'); headers.set('Referrer-Policy', 'no-referrer'); headers.set('X-Frame-Options', 'DENY'); headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"); return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers }); }
     try { return await handleApi(request, env); }
-    catch (error) { return fail(error.status ? error.message : 'Ocorreu um erro interno. Tente novamente.', error.status || 500); }
+    catch (error) {
+  if (!error?.status || error.status >= 500) {
+    console.error('Vértice API internal error', {
+      path: url.pathname,
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined
+    });
+  }
+  return fail(error.status ? error.message : 'Ocorreu um erro interno. Tente novamente.', error.status || 500); }
   }
 };
