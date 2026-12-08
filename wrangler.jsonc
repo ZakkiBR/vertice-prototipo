@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "vertice-gestao-juridica",
-      "database_id": "PREENCHA_COM_O_ID_DO_D1",
+      "database_id": "21792d8e-f799-42cd-803f-59c8a607f40d",
       "migrations_dir": "cloudflare/migrations"
     }
   ]
