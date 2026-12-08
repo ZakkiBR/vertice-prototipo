@@ -18,7 +18,7 @@ const token = (n = 32) => { const b = crypto.getRandomValues(new Uint8Array(n));
 const equal = (a, b) => { const x = new TextEncoder().encode(String(a)); const y = new TextEncoder().encode(String(b)); if (x.length !== y.length) return false; let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i]; return d === 0; };
 async function passwordHash(password, salt = crypto.getRandomValues(new Uint8Array(16))) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
-  const derived = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' }, key, 256);
+  const derived = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, key, 256);
   return { salt: hex(salt), hash: hex(derived) };
 }
 async function checkPassword(password, user) { return equal((await passwordHash(password, unhex(user.salt))).hash, user.hash); }
@@ -126,15 +126,6 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) { const asset = await env.ASSETS.fetch(request); const headers = new Headers(asset.headers); headers.set('X-Content-Type-Options', 'nosniff'); headers.set('Referrer-Policy', 'no-referrer'); headers.set('X-Frame-Options', 'DENY'); headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"); return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers }); }
     try { return await handleApi(request, env); }
-    catch (error) {
-      if (!error?.status || error.status >= 500) {
-        console.error('Vértice API internal error', {
-          path: url.pathname,
-          message: error instanceof Error ? error.message : String(error),
-          stack: error instanceof Error ? error.stack : undefined
-        });
-      }
-      return fail(error.status ? error.message : 'Ocorreu um erro interno. Tente novamente.', error.status || 500);
-    }
+    catch (error) { return fail(error.status ? error.message : 'Ocorreu um erro interno. Tente novamente.', error.status || 500); }
   }
 };
