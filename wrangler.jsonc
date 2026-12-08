@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vertice-gestao-juridica",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-12-08",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vertice-gestao-juridica",
+      "database_id": "PREENCHA_COM_O_ID_DO_D1",
+      "migrations_dir": "cloudflare/migrations"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "vertice-gestao-juridica",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Gestão jurídica com versão local e preparação para Cloudflare Workers + D1",
+  "scripts": {
+    "start": "node server.js",
+    "cf:dev": "wrangler dev",
+    "cf:deploy": "wrangler deploy",
+    "cf:d1:create": "wrangler d1 create vertice-gestao-juridica",
+    "cf:d1:migrate:local": "wrangler d1 migrations apply vertice-gestao-juridica --local",
+    "cf:d1:migrate:remote": "wrangler d1 migrations apply vertice-gestao-juridica --remote"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
