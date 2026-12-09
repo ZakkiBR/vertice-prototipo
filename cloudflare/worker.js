@@ -35,8 +35,15 @@ function digits(value) { return String(value || '').replace(/\D/g, ''); }
 function dataJudTribunal(court) { const value = String(court || '').toUpperCase().replace(/[^A-Z]/g, ''); for (const code of Object.keys(DATAJUD_ENDPOINTS)) if (value === code || value.includes(code) || value.includes(({TJSC:'SANTACATARINA',TJPR:'PARANA',TJSP:'SAOPAULO',TJRJ:'RIODEJANEIRO'})[code])) return code; return null; }
 async function syncDataJud(env, state) {
   if (env.DATAJUD_SYNC_ENABLED !== 'true' || !env.DATAJUD_API_KEY) return { enabled: false, checked: 0, imported: 0, skipped: 'Integração desativada ou sem chave configurada.' };
-  const data = state.data; let checked = 0, imported = 0, failed = 0;
-  const eligible = data.cases.filter(c => dataJudTribunal(c.court) && digits(c.number).length === 20 && c.status !== 'Arquivado');
+  const data = state.data; let checked = 0, found = 0, imported = 0, notFound = 0, noMovements = 0, failed = 0; const errors = {};
+  const skipped = { archived: 0, missingNumber: 0, invalidNumber: 0, unsupportedCourt: 0 };
+  const eligible = data.cases.filter(c => {
+    if (c.status === 'Arquivado') { skipped.archived++; return false; }
+    if (!clean(c.number, 80)) { skipped.missingNumber++; return false; }
+    if (digits(c.number).length !== 20) { skipped.invalidNumber++; return false; }
+    if (!dataJudTribunal(c.court)) { skipped.unsupportedCourt++; return false; }
+    return true;
+  });
   const cursor = (data.integrationStatus?.datajud?.nextIndex || 0) % Math.max(eligible.length, 1);
   const batch = eligible.length > 50 ? [...eligible.slice(cursor, cursor + 50), ...eligible.slice(0, Math.max(0, cursor + 50 - eligible.length))] : eligible;
   for (const c of batch) {
@@ -45,12 +52,15 @@ async function syncDataJud(env, state) {
     checked++;
     try {
       const response = await fetch(DATAJUD_ENDPOINTS[tribunal], { method: 'POST', headers: { 'Authorization': `APIKey ${env.DATAJUD_API_KEY}`, 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify({ size: 20, query: { match: { numeroProcesso: clean(c.number, 40) } }, sort: [{ dataHoraUltimaAtualizacao: { order: 'desc' } }] }), signal: AbortSignal.timeout(12000) });
-      if (!response.ok) { failed++; continue; }
+      if (!response.ok) { failed++; const status = String(response.status); errors[status] = (errors[status] || 0) + 1; continue; }
       const result = await response.json(), hit = result?.hits?.hits?.[0], source = hit?._source;
-      if (!source) continue;
+      if (!source) { notFound++; continue; }
+      found++;
       c.movements = Array.isArray(c.movements) ? c.movements : [];
       const existing = new Set(c.movements.map(m => m.externalKey).filter(Boolean));
-      for (const movement of (source.movimentos || []).slice(-20)) {
+      const receivedMovements = Array.isArray(source.movimentos) ? source.movimentos : [];
+      if (!receivedMovements.length) noMovements++;
+      for (const movement of receivedMovements.slice(-20)) {
         const summary = clean(movement.nome || movement.descricao || 'Movimentação sem descrição', 1000);
         const occurredAt = String(movement.dataHora || '').slice(0, 10);
         const externalKey = await sha256(`${tribunal}|${number}|${movement.codigo || ''}|${movement.dataHora || ''}|${summary}`);
@@ -59,12 +69,12 @@ async function syncDataJud(env, state) {
         existing.add(externalKey); imported++;
       }
       c.dataJudLastCheckedAt = new Date().toISOString();
-    } catch { failed++; }
+    } catch { failed++; errors.timeoutOrNetwork = (errors.timeoutOrNetwork || 0) + 1; }
   }
   const nextIndex = eligible.length ? (cursor + batch.length) % eligible.length : 0;
-  data.integrationStatus = { ...(data.integrationStatus || {}), datajud: { enabled: true, checkedAt: new Date().toISOString(), checked, imported, failed, nextIndex } };
+  data.integrationStatus = { ...(data.integrationStatus || {}), datajud: { enabled: true, checkedAt: new Date().toISOString(), eligible: eligible.length, checked, found, imported, notFound, noMovements, failed, errors, skipped, nextIndex } };
   await saveState(env.DB, state);
-  return { enabled: true, checked, imported, failed };
+  return { enabled: true, eligible: eligible.length, checked, found, imported, notFound, noMovements, failed, errors, skipped };
 }
 async function readBody(req) { return body(req); }
 function activeUser(data, userId) { return data.users.find(u => u.id === userId && u.active); }
