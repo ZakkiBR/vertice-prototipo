@@ -1,7 +1,7 @@
 const SESSION_TTL = 8 * 60 * 60 * 1000;
 const BODY_LIMIT = 128 * 1024;
 const PBKDF2_ITERATIONS = 100_000;
-const EMPTY = { users: [], clients: [], cases: [], tasks: [], appointments: [], documents: [], transactions: [], auditLog: [] };
+const EMPTY = { users: [], clients: [], cases: [], tasks: [], appointments: [], documents: [], transactions: [], auditLog: [], integrationStatus: {} };
 const STATUSES = ['Aguardando', 'Para hoje', 'Em andamento', 'Concluídas'];
 const AREAS = ['Cível', 'Trabalhista', 'Família', 'Previdenciário', 'Empresarial', 'Consumidor', 'Outros'];
 
@@ -30,6 +30,42 @@ function headersFor(req) { return { 'Set-Cookie': cookie('', 0), 'X-Content-Type
 async function body(req) { const text = await req.text(); if (new TextEncoder().encode(text).length > BODY_LIMIT) throw Object.assign(new Error('A solicitação ficou muito grande.'), { status: 413 }); if (!text) return {}; try { return JSON.parse(text); } catch { throw Object.assign(new Error('Não foi possível ler os dados enviados.'), { status: 400 }); } }
 async function loadState(DB) { await DB.prepare("INSERT OR IGNORE INTO app_state (id, version, payload, updated_at) VALUES (1, 0, ?, ?)").bind(JSON.stringify(EMPTY), new Date().toISOString()).run(); const row = await DB.prepare('SELECT version, payload FROM app_state WHERE id = 1').first(); const data = { ...EMPTY, ...JSON.parse(row.payload) }; data.users = data.users.map(u => ({ ...u, role: normalizedRole(u.role) })); return { version: row.version, data }; }
 async function saveState(DB, state) { const result = await DB.prepare('UPDATE app_state SET payload = ?, version = version + 1, updated_at = ? WHERE id = 1 AND version = ?').bind(JSON.stringify(state.data), new Date().toISOString(), state.version).run(); if (!result.meta.changes) throw Object.assign(new Error('Os dados foram alterados por outra pessoa. Atualize a tela e tente novamente.'), { status: 409 }); }
+const DATAJUD_ENDPOINTS = { TJSC: 'https://api-publica.datajud.cnj.jus.br/api_publica_tjsc/_search', TJPR: 'https://api-publica.datajud.cnj.jus.br/api_publica_tjpr/_search', TJSP: 'https://api-publica.datajud.cnj.jus.br/api_publica_tjsp/_search', TJRJ: 'https://api-publica.datajud.cnj.jus.br/api_publica_tjrj/_search' };
+function digits(value) { return String(value || '').replace(/\D/g, ''); }
+function dataJudTribunal(court) { const value = String(court || '').toUpperCase().replace(/[^A-Z]/g, ''); for (const code of Object.keys(DATAJUD_ENDPOINTS)) if (value === code || value.includes(code) || value.includes(({TJSC:'SANTACATARINA',TJPR:'PARANA',TJSP:'SAOPAULO',TJRJ:'RIODEJANEIRO'})[code])) return code; return null; }
+async function syncDataJud(env, state) {
+  if (env.DATAJUD_SYNC_ENABLED !== 'true' || !env.DATAJUD_API_KEY) return { enabled: false, checked: 0, imported: 0, skipped: 'Integração desativada ou sem chave configurada.' };
+  const data = state.data; let checked = 0, imported = 0, failed = 0;
+  const eligible = data.cases.filter(c => dataJudTribunal(c.court) && digits(c.number).length === 20 && c.status !== 'Arquivado');
+  const cursor = (data.integrationStatus?.datajud?.nextIndex || 0) % Math.max(eligible.length, 1);
+  const batch = eligible.length > 50 ? [...eligible.slice(cursor, cursor + 50), ...eligible.slice(0, Math.max(0, cursor + 50 - eligible.length))] : eligible;
+  for (const c of batch) {
+    const tribunal = dataJudTribunal(c.court), number = digits(c.number);
+    if (!tribunal || number.length !== 20 || c.status === 'Arquivado') continue;
+    checked++;
+    try {
+      const response = await fetch(DATAJUD_ENDPOINTS[tribunal], { method: 'POST', headers: { 'Authorization': `APIKey ${env.DATAJUD_API_KEY}`, 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify({ size: 20, query: { match: { numeroProcesso: clean(c.number, 40) } }, sort: [{ dataHoraUltimaAtualizacao: { order: 'desc' } }] }), signal: AbortSignal.timeout(12000) });
+      if (!response.ok) { failed++; continue; }
+      const result = await response.json(), hit = result?.hits?.hits?.[0], source = hit?._source;
+      if (!source) continue;
+      c.movements = Array.isArray(c.movements) ? c.movements : [];
+      const existing = new Set(c.movements.map(m => m.externalKey).filter(Boolean));
+      for (const movement of (source.movimentos || []).slice(-20)) {
+        const summary = clean(movement.nome || movement.descricao || 'Movimentação sem descrição', 1000);
+        const occurredAt = String(movement.dataHora || '').slice(0, 10);
+        const externalKey = await sha256(`${tribunal}|${number}|${movement.codigo || ''}|${movement.dataHora || ''}|${summary}`);
+        if (existing.has(externalKey)) continue;
+        c.movements.push({ id: id(), externalKey, summary, occurredAt: validDate(occurredAt) ? occurredAt : new Date().toISOString().slice(0, 10), source: `DataJud CNJ · ${tribunal}`, sourceReference: clean(hit._id || '', 300), receivedAt: new Date().toISOString(), reviewStatus: 'Pendente de conferencia', reviewedById: '', reviewedAt: '', reviewNote: '', recordedById: 'datajud', externalCode: clean(movement.codigo || '', 80) });
+        existing.add(externalKey); imported++;
+      }
+      c.dataJudLastCheckedAt = new Date().toISOString();
+    } catch { failed++; }
+  }
+  const nextIndex = eligible.length ? (cursor + batch.length) % eligible.length : 0;
+  data.integrationStatus = { ...(data.integrationStatus || {}), datajud: { enabled: true, checkedAt: new Date().toISOString(), checked, imported, failed, nextIndex } };
+  await saveState(env.DB, state);
+  return { enabled: true, checked, imported, failed };
+}
 async function readBody(req) { return body(req); }
 function activeUser(data, userId) { return data.users.find(u => u.id === userId && u.active); }
 function recordTransfer(data, { entityType, entityId, fromUserId, toUserId, byUserId, reason }) { const entry = { id: id(), entityType, entityId, fromUserId, toUserId, byUserId, reason: clean(reason, 500), createdAt: new Date().toISOString() }; data.auditLog.push(entry); if (data.auditLog.length > 10000) data.auditLog.splice(0, data.auditLog.length - 10000); return entry; }
@@ -98,6 +134,14 @@ async function handleApi(request, env) {
   }
   if (user.mustChangePassword) return fail('Troque a senha temporária antes de continuar.', 403);
 
+  if (route === '/api/integrations/datajud' && method === 'GET') return json({ available: env.DATAJUD_SYNC_ENABLED === 'true' && !!env.DATAJUD_API_KEY, lastRun: data.integrationStatus?.datajud || null, note: 'A consulta importa movimentações para conferência. Ela não cadastra nem confirma prazos.' });
+  if (route === '/api/integrations/datajud/sync' && method === 'POST') {
+    if (!managerOnly(user)) return fail('Apenas uma pessoa gestora pode iniciar a sincronização.', 403);
+    if (env.DATAJUD_SYNC_ENABLED !== 'true' || !env.DATAJUD_API_KEY) return fail('DataJud ainda não está habilitado. Configure a chave secreta e DATAJUD_SYNC_ENABLED no Cloudflare.', 503);
+    const result = await syncDataJud(env, state);
+    return json(result);
+  }
+
   if (route === '/api/dashboard' && method === 'GET') { const tasks=visibleTasks(data,user),cases=visibleCases(data,user),appointments=user.role==='gestor'?data.appointments:data.appointments.filter(x=>x.responsibleId===user.id),today=new Date().toISOString().slice(0,10);return json({clients:data.clients.length,cases:cases.filter(c=>c.status!=='Arquivado').length,openTasks:tasks.filter(t=>t.status!=='Concluídas').length,deadlinesToday:cases.filter(c=>c.deadline===today&&c.deadlineStatus!=='Cumprido').length+tasks.filter(t=>t.dueDate===today&&t.status!=='Concluídas').length,appointmentsToday:appointments.filter(x=>x.date===today).length,tasks:tasks.sort((x,y)=>(x.dueDate||'9999').localeCompare(y.dueDate||'9999')).slice(0,8)}); }
   if (route === '/api/clients' && method === 'GET') return json({ clients: data.clients.slice().sort((a,b)=>a.name.localeCompare(b.name,'pt-BR')) });
   if (route === '/api/clients' && method === 'POST') { const b=await reqBody(), name=clean(b.name,140), mail=email(b.email); if(name.length<2)return fail('Informe o nome do cliente.');if(mail&&!validEmail(mail))return fail('Confira o e-mail informado.');const record={id:id(),name,phone:clean(b.phone,40),email:mail,notes:clean(b.notes,1000),createdAt:new Date().toISOString()};data.clients.push(record);await saveState(DB,state);return json({client:record},201); }
@@ -142,5 +186,12 @@ export default {
       }
       return fail(error.status ? error.message : 'Ocorreu um erro interno. Tente novamente.', error.status || 500);
     }
+  },
+  async scheduled(controller, env, ctx) {
+    if (env.DATAJUD_SYNC_ENABLED !== 'true' || !env.DATAJUD_API_KEY) return;
+    ctx.waitUntil((async () => {
+      const state = await loadState(env.DB);
+      await syncDataJud(env, state);
+    })());
   }
 };

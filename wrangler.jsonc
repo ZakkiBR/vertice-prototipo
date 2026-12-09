@@ -3,6 +3,9 @@
   "name": "vertice-prototipo",
   "main": "cloudflare/worker.js",
   "compatibility_date": "2026-12-08",
+  "triggers": {
+    "crons": ["0 */6 * * *"]
+  },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

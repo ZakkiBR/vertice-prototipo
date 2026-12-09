@@ -1,1 +1,3 @@
-# Arquivo de exemplo sem credenciais. Não coloque senhas ou tokens no Git.
+# Para desenvolvimento local, mantenha desativado até confirmar os termos aplicáveis.
+DATAJUD_SYNC_ENABLED=false
+# DATAJUD_API_KEY=adicione_localmente_e_nunca_envie_ao_Git

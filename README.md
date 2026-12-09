@@ -34,7 +34,19 @@ A Cloudflare oferece um plano gratuito para Workers e D1. A documentação consu
 - [Limites e preços de Workers](https://developers.cloudflare.com/workers/platform/pricing/)
 - [Preços de D1](https://developers.cloudflare.com/d1/platform/pricing/)
 
-Esta migração é uma base técnica inicial, não uma certificação de segurança nem uma implantação pronta para dados jurídicos reais. O D1 guarda a aplicação em um registro JSON versionado com escrita condicional para evitar sobrescrita silenciosa em edições simultâneas. Antes de uso real, falta revisar controles de acesso por caso, política de retenção, exportação/backup e recuperação, monitoramento, segurança independente e requisitos de privacidade do escritório. A versão não inclui upload dos documentos jurídicos nem integração com tribunais.
+Esta migração é uma base técnica inicial, não uma certificação de segurança nem uma implantação pronta para dados jurídicos reais. O D1 guarda a aplicação em um registro JSON versionado. Antes do uso real, ainda precisam ser revisados os controles de acesso por processo, a retenção, os backups, a recuperação, a segurança e a privacidade do escritório. A integração DataJud é experimental; os portais autenticados ainda não estão conectados.
+
+## Integração experimental DataJud
+
+O Worker tem um conector opt-in para consultar movimentações na API pública DataJud do CNJ para TJSC, TJPR, TJSP e TJRJ. Ele compara processos cadastrados, importa apenas movimentações e marca cada item novo como **Pendente de conferência**. Não cria, altera ou confirma prazo processual. A gestora pode iniciar uma consulta na tela Processos; o Cron do Cloudflare tenta atualizar a fila a cada seis horas. Cada rodada limita a consulta a 50 processos.
+
+Somente depois de confirmar que o uso é permitido, configure `DATAJUD_API_KEY` como secret do Worker e `DATAJUD_SYNC_ENABLED` com o valor `true` em **Workers & Pages → vertice-prototipo → Settings → Variables and Secrets**. Até lá, mantenha a variável ausente ou `false`. Não coloque a chave no GitHub, no código do navegador ou em mensagem. Em seguida, publique a versão que contém o Cron Trigger. O botão de consulta fica bloqueado enquanto a integração estiver desativada.
+
+O conector é experimental: a resposta do DataJud pode estar incompleta ou atrasada e deve ser conferida no portal oficial. Antes de ativar, confirme que o uso específico do escritório atende aos termos vigentes do CNJ. O uso comercial ou a oferta desse recurso a outros escritórios exige nova verificação de permissão/termos; mantenha desligado até isso ser resolvido.
+
+### Portais autenticados (eproc, PJe, Projudi e SAJ)
+
+Esses portais não estão conectados ainda. Cada tribunal precisa autorizar e documentar o canal de integração (por exemplo MNI, quando disponível), indicar ambiente e operações permitidas e definir autenticação, certificado e homologação. A implementação deve usar esses canais oficiais; não automatizar login/senha ou contornar CAPTCHA/2FA. Não armazene credenciais pessoais em D1. Até haver autorização e especificação técnica de cada tribunal, a consulta autenticada permanece desativada e as movimentações podem ser registradas manualmente para conferência.
 
 ## Perfis incluídos
 
@@ -51,5 +63,5 @@ A visão de registros é compartilhada nesta versão. A regra de confidencialida
 - `server.js` — execução local em Node.
 - `cloudflare/worker.js` — backend Cloudflare Workers.
 - `cloudflare/migrations/0001_initial.sql` — tabelas de estado, sessões e tentativas de login no D1.
-- `.github/workflows/deploy-cloudflare.yml` — publicação automática depois de push na branch principal.
+- `.github/workflows/deploy-cloudflare.yml` - publicação manual pela aba Actions depois de preparar D1 e os secrets.
 - `wrangler.jsonc` — configuração Cloudflare; atualizar o ID D1 antes do deploy.
