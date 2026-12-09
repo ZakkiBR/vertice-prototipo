@@ -3,6 +3,9 @@
   "name": "vertice-prototipo",
   "main": "cloudflare/worker.js",
   "compatibility_date": "2026-12-08",
+  "vars": {
+    "DATAJUD_SYNC_ENABLED": "true"
+  },
   "triggers": {
     "crons": ["0 */6 * * *"]
   },
