@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "vertice-gestao-juridica",
+  "name": "vertice-prototipo",
   "main": "cloudflare/worker.js",
   "compatibility_date": "2026-12-08",
   "assets": {
@@ -17,3 +17,4 @@
     }
   ]
 }
+
