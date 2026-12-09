@@ -201,7 +201,7 @@ function wirePageActions(){
   $$('[data-case-transfer]').forEach(button=>button.onclick=()=>openRecordModal('case-transfer',button.dataset.caseTransfer));
   $$('[data-task-transfer]').forEach(button=>button.onclick=()=>openRecordModal('task-transfer',button.dataset.taskTransfer));
   $$('[data-user-transfer]').forEach(button=>button.onclick=()=>openRecordModal('user-transfer',button.dataset.userTransfer));
-  $('[data-case-movements]').forEach(button=>button.onclick=()=>openMovementPanel(button.dataset.caseMovements));
+  $$('[data-case-movements]').forEach(button=>button.onclick=()=>openMovementPanel(button.dataset.caseMovements));
   const dataJudButton=$('[data-datajud-sync]');if(dataJudButton)dataJudButton.onclick=async()=>{dataJudButton.disabled=true;dataJudButton.textContent='Consultando…';try{const result=await api('/api/integrations/datajud/sync',{method:'POST',body:'{}'});toast(`Consulta concluída: ${result.checked} processo(s), ${result.imported} nova(s) movimentação(ões).`);await renderPage();}catch(error){toast(error.message);dataJudButton.disabled=false;dataJudButton.textContent='Consultar agora';}};
   $$('[data-case-history]').forEach(button=>button.onclick=()=>{const c=cache.cases.find(x=>x.id===button.dataset.caseHistory);if(c)showAssignmentHistory(`Histórico · ${c.title}`,c.transferHistory||[]);});
   $$('[data-task-history]').forEach(button=>button.onclick=()=>{const t=cache.tasks.find(x=>x.id===button.dataset.taskHistory);if(t)showAssignmentHistory(`Histórico · ${t.title}`,t.assignmentHistory||[]);});
