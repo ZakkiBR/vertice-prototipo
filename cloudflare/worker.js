@@ -76,6 +76,152 @@ async function syncDataJud(env, state) {
   await saveState(env.DB, state);
   return { enabled: true, eligible: eligible.length, checked, found, imported, notFound, noMovements, failed, errors, skipped };
 }
+function googleConfigured(env) { return !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REDIRECT_URI && env.GOOGLE_TOKEN_ENCRYPTION_KEY); }
+function decodeBase64(value) { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
+function encodeBase64(value) { return btoa(String.fromCharCode(...new Uint8Array(value))); }
+async function googleEncryptionKey(env) {
+  const bytes = decodeBase64(env.GOOGLE_TOKEN_ENCRYPTION_KEY || '');
+  if (bytes.length !== 32) throw new Error('GOOGLE_TOKEN_ENCRYPTION_KEY precisa ser uma chave Base64 de 32 bytes.');
+  return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function encryptGoogleToken(env, value) {
+  const iv = crypto.getRandomValues(new Uint8Array(12)), key = await googleEncryptionKey(env);
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(value));
+  return `${encodeBase64(iv)}.${encodeBase64(cipher)}`;
+}
+async function decryptGoogleToken(env, value) {
+  const [ivText, cipherText] = String(value || '').split('.');
+  if (!ivText || !cipherText) throw new Error('Credencial Google armazenada em formato inválido.');
+  const key = await googleEncryptionKey(env), plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decodeBase64(ivText) }, key, decodeBase64(cipherText));
+  return new TextDecoder().decode(plain);
+}
+async function googleTokenRequest(body) {
+  const response = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body), signal: AbortSignal.timeout(15000) });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`Google OAuth respondeu HTTP ${response.status}${result.error ? ` (${clean(result.error, 80)})` : ''}.`);
+  return result;
+}
+async function handleGoogleCallback(request, env) {
+  const url = new URL(request.url), stateValue = clean(url.searchParams.get('state'), 200), code = clean(url.searchParams.get('code'), 4000);
+  const redirect = result => Response.redirect(`${url.origin}/?google_calendar=${result}`, 303);
+  try {
+    if (!googleConfigured(env)) return redirect('not_configured');
+    if (url.searchParams.has('error')) return redirect('denied');
+    if (!stateValue || !code) return redirect('invalid');
+    const stateHash = await sha256(stateValue), row = await env.DB.prepare('SELECT user_id, expires_at FROM google_calendar_oauth_states WHERE state_hash = ?').bind(stateHash).first();
+    if (!row || row.expires_at < Date.now()) return redirect('invalid');
+    await env.DB.prepare('DELETE FROM google_calendar_oauth_states WHERE state_hash = ?').bind(stateHash).run();
+    const tokens = await googleTokenRequest({ code, client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, redirect_uri: env.GOOGLE_REDIRECT_URI, grant_type: 'authorization_code' });
+    const existing = await env.DB.prepare('SELECT refresh_token_encrypted FROM google_calendar_connections WHERE user_id = ?').bind(row.user_id).first();
+    const encryptedRefresh = tokens.refresh_token ? await encryptGoogleToken(env, tokens.refresh_token) : existing?.refresh_token_encrypted;
+    if (!encryptedRefresh) return redirect('token_missing');
+    await env.DB.prepare(`INSERT INTO google_calendar_connections (user_id, refresh_token_encrypted, connected_at, last_synced_at, last_sync_count, last_sync_error)
+      VALUES (?, ?, ?, NULL, 0, NULL) ON CONFLICT(user_id) DO UPDATE SET refresh_token_encrypted=excluded.refresh_token_encrypted, connected_at=excluded.connected_at, last_sync_error=NULL`)
+      .bind(row.user_id, encryptedRefresh, new Date().toISOString()).run();
+    return redirect('connected');
+  } catch (error) {
+    console.error('Google Calendar callback failed', error instanceof Error ? error.message : String(error));
+    return redirect('error');
+  }
+}
+async function googleAccessToken(env, connection) {
+  const refreshToken = await decryptGoogleToken(env, connection.refresh_token_encrypted);
+  const tokens = await googleTokenRequest({ client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, refresh_token: refreshToken, grant_type: 'refresh_token' });
+  return tokens.access_token;
+}
+async function googleApiRequest(accessToken, path, method = 'GET', payload) {
+  const response = await fetch(`https://www.googleapis.com/calendar/v3${path}`, { method, headers: { Authorization: `Bearer ${accessToken}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) }, ...(payload ? { body: JSON.stringify(payload) } : {}), signal: AbortSignal.timeout(20000) });
+  if (response.status === 204) return null;
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`Google Calendar respondeu HTTP ${response.status}${result.error?.message ? `: ${clean(result.error.message, 180)}` : ''}.`);
+  return result;
+}
+function googleEventFromAppointment(appointment) {
+  const start = `${appointment.date}T${appointment.time}:00-03:00`;
+  const end = new Date(Date.parse(start) + appointment.duration * 60000).toISOString();
+  return { summary: appointment.title, description: appointment.notes || '', start: { dateTime: start, timeZone: 'America/Sao_Paulo' }, end: { dateTime: end, timeZone: 'America/Sao_Paulo' }, extendedProperties: { private: { verticeAppointmentId: appointment.id, verticeType: appointment.type || 'Atendimento' } } };
+}
+function saoPauloDate(date) { const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date).map(part => [part.type, part.value])); return `${parts.year}-${parts.month}-${parts.day}`; }
+async function writeAppointmentToGoogle(env, userId, appointment, method = 'POST') {
+  const connection = await env.DB.prepare('SELECT * FROM google_calendar_connections WHERE user_id = ?').bind(userId).first();
+  if (!connection) return { synced: false };
+  const accessToken = await googleAccessToken(env, connection), payload = googleEventFromAppointment(appointment);
+  const path = appointment.googleEventId ? `/calendars/primary/events/${encodeURIComponent(appointment.googleEventId)}` : '/calendars/primary/events';
+  const result = await googleApiRequest(accessToken, path, method, method === 'DELETE' ? undefined : payload);
+  if (method === 'DELETE') return { synced: true };
+  appointment.googleEventId = result.id;
+  appointment.googleSyncedAt = new Date().toISOString();
+  return { synced: true };
+}
+function googleEventValues(userId, event) {
+  const start = event.start?.dateTime || event.start?.date, end = event.end?.dateTime || event.end?.date;
+  if (!event.id || !start || !end) return null;
+  return { userId, calendarId: 'primary', eventId: clean(event.id, 1024), title: clean(event.summary || 'Sem título', 300), description: clean(event.description || '', 8000), location: clean(event.location || '', 1000), start, end, timeZone: clean(event.start?.timeZone || event.end?.timeZone || '', 100), allDay: event.start?.date ? 1 : 0, visibility: clean(event.visibility || 'default', 30), status: clean(event.status || 'confirmed', 30), htmlLink: clean(event.htmlLink || '', 2000), updated: clean(event.updated || '', 80) };
+}
+async function syncGoogleCalendar(env, state, userId, connection) {
+  const accessToken = await googleAccessToken(env, connection); let pageToken = '', nextSyncToken = '', synced = 0, deleted = 0, pages = 0;
+  for (const appointment of state.data.appointments.filter(item => item.responsibleId === userId && !item.googleEventId)) {
+    const created = await googleApiRequest(accessToken, '/calendars/primary/events', 'POST', googleEventFromAppointment(appointment));
+    appointment.googleEventId = created.id;
+    appointment.googleSyncedAt = new Date().toISOString();
+    synced++;
+    await saveState(env.DB, state); state.version++;
+  }
+  let syncToken = connection.sync_token || '';
+  while (true) {
+    if (++pages > 40) throw new Error('A agenda tem mais de 100 mil itens; a sincronização precisa ser dividida.');
+    const params = new URLSearchParams({ maxResults: '2500', singleEvents: 'true', showDeleted: 'true' });
+    if (syncToken) params.set('syncToken', syncToken);
+    if (pageToken) params.set('pageToken', pageToken);
+    const response = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events?${params}`, { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(20000) });
+    if (response.status === 410 && syncToken) {
+      await env.DB.prepare('DELETE FROM google_calendar_events WHERE user_id = ?').bind(userId).run();
+      syncToken = ''; pageToken = ''; pages = 0; continue;
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(`Google Calendar respondeu HTTP ${response.status}${payload.error?.message ? `: ${clean(payload.error.message, 180)}` : ''}.`);
+    const statements = [];
+    for (const event of payload.items || []) {
+      if (event.status === 'cancelled') {
+        const linked = state.data.appointments.find(item => item.responsibleId === userId && item.googleEventId === event.id);
+        if (linked) state.data.appointments = state.data.appointments.filter(item => item.id !== linked.id);
+        statements.push(env.DB.prepare('DELETE FROM google_calendar_events WHERE user_id = ? AND calendar_id = ? AND event_id = ?').bind(userId, 'primary', clean(event.id, 1024))); deleted++; continue;
+      }
+      const value = googleEventValues(userId, event); if (!value) continue;
+      const linked = state.data.appointments.find(item => item.responsibleId === userId && item.googleEventId === event.id);
+      if (linked && event.start?.dateTime && event.end?.dateTime) {
+        const startDate = new Date(event.start.dateTime);
+        linked.title = value.title;
+        linked.date = saoPauloDate(startDate);
+        linked.time = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(startDate);
+        linked.duration = Math.max(15, Math.round((Date.parse(event.end.dateTime) - Date.parse(event.start.dateTime)) / 60000));
+        linked.type = clean(event.extendedProperties?.private?.verticeType || linked.type, 60);
+        linked.notes = clean(event.description || '', 500);
+        linked.googleSyncedAt = value.updated;
+        synced++;
+        continue;
+      }
+      statements.push(env.DB.prepare(`INSERT INTO google_calendar_events (user_id, calendar_id, event_id, title, description, location, start_value, end_value, time_zone, all_day, visibility, status, html_link, event_updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, calendar_id, event_id) DO UPDATE SET title=excluded.title, description=excluded.description, location=excluded.location, start_value=excluded.start_value, end_value=excluded.end_value, time_zone=excluded.time_zone, all_day=excluded.all_day, visibility=excluded.visibility, status=excluded.status, html_link=excluded.html_link, event_updated=excluded.event_updated`)
+        .bind(value.userId, value.calendarId, value.eventId, value.title, value.description, value.location, value.start, value.end, value.timeZone, value.allDay, value.visibility, value.status, value.htmlLink, value.updated)); synced++;
+    }
+    for (let i = 0; i < statements.length; i += 100) await env.DB.batch(statements.slice(i, i + 100));
+    pageToken = payload.nextPageToken || ''; nextSyncToken = payload.nextSyncToken || nextSyncToken;
+    if (!pageToken) break;
+  }
+  await saveState(env.DB, state); state.version++;
+  if (nextSyncToken) await env.DB.prepare('UPDATE google_calendar_connections SET sync_token = ?, last_synced_at = ?, last_sync_count = ?, last_sync_error = NULL WHERE user_id = ?').bind(nextSyncToken, new Date().toISOString(), synced, userId).run();
+  else await env.DB.prepare('UPDATE google_calendar_connections SET last_synced_at = ?, last_sync_count = ?, last_sync_error = NULL WHERE user_id = ?').bind(new Date().toISOString(), synced, userId).run();
+  return { synced, deleted, pages, lastSyncedAt: new Date().toISOString() };
+}
+function googleAppointment(row, data, viewer) {
+  const owner = data.users.find(item => item.id === row.user_id), ownsDetails = viewer.id === row.user_id;
+  const start = row.start_value || '', end = row.end_value || '', date = start.slice(0, 10), time = row.all_day ? 'Dia inteiro' : (start.slice(11, 16) || 'Dia inteiro');
+  const duration = row.all_day ? 1440 : Math.max(15, Math.round((Date.parse(end) - Date.parse(start)) / 60000) || 30);
+  const notes = ownsDetails ? [row.description, row.location, row.html_link].filter(Boolean).join('\n') : 'Detalhes privados; visíveis apenas para a pessoa titular da agenda.';
+  return { id: `google-${row.event_id}`, title: ownsDetails ? row.title : 'Indisponível · Google Calendar', date, time, duration, type: 'Google Calendar', clientId: '', caseId: '', responsibleId: row.user_id, responsibleName: owner?.name || 'Conta desativada', notes, source: 'google', allDay: !!row.all_day, visibility: ownsDetails ? row.visibility : 'private' };
+}
 async function readBody(req) { return body(req); }
 function activeUser(data, userId) { return data.users.find(u => u.id === userId && u.active); }
 function recordTransfer(data, { entityType, entityId, fromUserId, toUserId, byUserId, reason }) { const entry = { id: id(), entityType, entityId, fromUserId, toUserId, byUserId, reason: clean(reason, 500), createdAt: new Date().toISOString() }; data.auditLog.push(entry); if (data.auditLog.length > 10000) data.auditLog.splice(0, data.auditLog.length - 10000); return entry; }
@@ -151,6 +297,32 @@ async function handleApi(request, env) {
     const result = await syncDataJud(env, state);
     return json(result);
   }
+  if (route === '/api/integrations/google/status' && method === 'GET') {
+    const connection = await DB.prepare('SELECT connected_at, last_synced_at, last_sync_count, last_sync_error FROM google_calendar_connections WHERE user_id = ?').bind(user.id).first();
+    return json({ configured: googleConfigured(env), connected: !!connection, lastSyncedAt: connection?.last_synced_at || null, lastSyncCount: connection?.last_sync_count || 0, lastError: connection?.last_sync_error || null, redirectUri: env.GOOGLE_REDIRECT_URI || '' });
+  }
+  if (route === '/api/integrations/google/connect' && method === 'GET') {
+    if (!googleConfigured(env)) return fail('Integração Google ainda não configurada no Cloudflare.', 503);
+    await DB.prepare('DELETE FROM google_calendar_oauth_states WHERE expires_at < ?').bind(Date.now()).run();
+    const stateValue = token(32), stateHash = await sha256(stateValue);
+    await DB.prepare('INSERT INTO google_calendar_oauth_states (state_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').bind(stateHash, user.id, Date.now() + 10 * 60 * 1000, new Date().toISOString()).run();
+    const authorization = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    authorization.search = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, redirect_uri: env.GOOGLE_REDIRECT_URI, response_type: 'code', scope: 'https://www.googleapis.com/auth/calendar.events', access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true', state: stateValue }).toString();
+    return Response.redirect(authorization.toString(), 302);
+  }
+  if (route === '/api/integrations/google/sync' && method === 'POST') {
+    if (!googleConfigured(env)) return fail('Google Calendar ainda não está configurado no Cloudflare.', 503);
+    const connection = await DB.prepare('SELECT * FROM google_calendar_connections WHERE user_id = ?').bind(user.id).first();
+    if (!connection) return fail('Conecte sua conta Google antes de sincronizar.', 409);
+    try { return json({ ok: true, ...await syncGoogleCalendar(env, state, user.id, connection) }); }
+    catch (error) { await DB.prepare('UPDATE google_calendar_connections SET last_sync_error = ? WHERE user_id = ?').bind(clean(error.message, 300), user.id).run(); return fail(error.message || 'Não foi possível sincronizar a agenda Google.', 502); }
+  }
+  if (route === '/api/integrations/google/disconnect' && method === 'POST') {
+    const existing = await DB.prepare('SELECT refresh_token_encrypted FROM google_calendar_connections WHERE user_id = ?').bind(user.id).first();
+    if (existing) { try { const refreshToken = await decryptGoogleToken(env, existing.refresh_token_encrypted); await fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: refreshToken }), signal: AbortSignal.timeout(8000) }); } catch {} }
+    await DB.batch([DB.prepare('DELETE FROM google_calendar_connections WHERE user_id = ?').bind(user.id), DB.prepare('DELETE FROM google_calendar_events WHERE user_id = ?').bind(user.id), DB.prepare('DELETE FROM google_calendar_oauth_states WHERE user_id = ?').bind(user.id)]);
+    return json({ ok: true });
+  }
 
   if (route === '/api/dashboard' && method === 'GET') { const tasks=visibleTasks(data,user),cases=visibleCases(data,user),appointments=user.role==='gestor'?data.appointments:data.appointments.filter(x=>x.responsibleId===user.id),today=new Date().toISOString().slice(0,10);return json({clients:data.clients.length,cases:cases.filter(c=>c.status!=='Arquivado').length,openTasks:tasks.filter(t=>t.status!=='Concluídas').length,deadlinesToday:cases.filter(c=>c.deadline===today&&c.deadlineStatus!=='Cumprido').length+tasks.filter(t=>t.dueDate===today&&t.status!=='Concluídas').length,appointmentsToday:appointments.filter(x=>x.date===today).length,tasks:tasks.sort((x,y)=>(x.dueDate||'9999').localeCompare(y.dueDate||'9999')).slice(0,8)}); }
   if (route === '/api/clients' && method === 'GET') return json({ clients: data.clients.slice().sort((a,b)=>a.name.localeCompare(b.name,'pt-BR')) });
@@ -166,8 +338,43 @@ async function handleApi(request, env) {
   if(route==='/api/tasks'&&method==='POST'){const b=await reqBody(),title=clean(b.title,180);if(title.length<3)return fail('Enter a task title.');if(b.caseId&&!data.cases.some(c=>c.id===b.caseId))return fail('Choose a valid case.');if(b.dueDate&&!validDate(b.dueDate))return fail('Enter a valid date.');if(b.dueTime&&!/^[0-2]\d:[0-5]\d$/.test(b.dueTime))return fail('Enter a valid time.');const requestedOwner=activeUser(data,b.ownerId)||user;const owner=requestedOwner.id;if(user.role==='estagiario'&&owner!==user.id)return fail('Interns can create tasks only for themselves.',403);if(user.role==='advogado'&&!['advogado','estagiario'].includes(requestedOwner.role))return fail('Lawyers can assign tasks to lawyers or interns.',403);const rec={id:id(),title,caseId:b.caseId||'',clientId:b.clientId||data.cases.find(c=>c.id===b.caseId)?.clientId||'',ownerId:owner,createdById:user.id,dueDate:b.dueDate||'',dueTime:b.dueTime||'',status:STATUSES.includes(b.status)?b.status:'Aguardando',priority:b.priority==='Alta'?'Alta':'Normal',assignmentHistory:[],createdAt:new Date().toISOString()};data.tasks.push(rec);await saveState(DB,state);return json({task:taskForUi(data,rec)},201);}
   const taskMatch=route.match(/^\/api\/tasks\/([\w-]+)$/);if(taskMatch&&method==='PATCH'){const t=data.tasks.find(x=>x.id===taskMatch[1]);if(!t)return fail('Task not found.',404);if(!canEditTask(data,user,t))return fail('You can update only your assigned tasks or tasks in your cases.',403);const b=await reqBody();if(b.status&&!STATUSES.includes(b.status))return fail('Invalid status.');if(b.status)t.status=b.status;if(b.priority)t.priority=b.priority==='Alta'?'Alta':'Normal';await saveState(DB,state);return json({task:taskForUi(data,t)});}
   const taskTransfer=route.match(/^\/api\/tasks\/([\w-]+)\/transfer$/);if(taskTransfer&&method==='POST'){const t=data.tasks.find(x=>x.id===taskTransfer[1]);if(!t)return fail('Task not found.',404);if(!(user.role==='gestor'||(user.role==='advogado'&&(t.ownerId===user.id||data.cases.some(c=>c.id===t.caseId&&c.responsibleId===user.id)))))return fail('Only the manager or responsible lawyer can transfer this task.',403);if(t.status==='Concluídas')return fail('Completed tasks cannot be transferred.');const b=await reqBody(),target=activeUser(data,b.ownerId),reason=clean(b.reason,500);if(!target||!['advogado','estagiario'].includes(target.role))return fail('Choose an active lawyer or intern to receive the task.');if(target.id===t.ownerId)return fail('This task already belongs to that person.');if(reason.length<3)return fail('Enter the transfer reason.');const from=t.ownerId;t.ownerId=target.id;t.assignmentHistory=t.assignmentHistory||[];t.assignmentHistory.push(recordTransfer(data,{entityType:'task',entityId:t.id,fromUserId:from,toUserId:target.id,byUserId:user.id,reason}));await saveState(DB,state);return json({task:taskForUi(data,t)});}
-  if(route==='/api/appointments'&&method==='GET'){const appointments=user.role==='gestor'?data.appointments:data.appointments.filter(a=>a.responsibleId===user.id);return json({appointments:appointments.slice().sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time)).map(a=>({...a,clientName:data.clients.find(c=>c.id===a.clientId)?.name||'',caseTitle:data.cases.find(c=>c.id===a.caseId)?.title||'',responsibleName:data.users.find(u=>u.id===a.responsibleId)?.name||''}))});}
-  if(route==='/api/appointments'&&method==='POST'){const b=await reqBody(),title=clean(b.title,180);if(title.length<3)return fail('Enter the appointment title.');if(!validDate(b.date)||!b.date||!/^[0-2]\d:[0-5]\d$/.test(b.time||''))return fail('Enter a valid date and time.');if(b.clientId&&!data.clients.some(c=>c.id===b.clientId))return fail('Choose a valid client.');if(b.caseId&&!data.cases.some(c=>c.id===b.caseId))return fail('Choose a valid case.');const responsible=activeUser(data,b.responsibleId)||user;if(user.role==='estagiario'&&responsible.id!==user.id)return fail('Interns can schedule appointments only for themselves.',403);const rec={id:id(),title,date:b.date,time:b.time,duration:Math.min(480,Math.max(15,Number(b.duration)||30)),type:['Audiência','Atendimento','Reunião','Prazo interno'].includes(b.type)?b.type:'Atendimento',clientId:b.clientId||'',caseId:b.caseId||'',responsibleId:responsible.id,notes:clean(b.notes,500),createdAt:new Date().toISOString()};data.appointments.push(rec);await saveState(DB,state);return json({appointment:rec},201);}
+  if(route==='/api/appointments'&&method==='GET'){
+    const appointments=user.role==='gestor'?data.appointments:data.appointments.filter(a=>a.responsibleId===user.id);
+    const googleRows=await DB.prepare(user.role==='gestor'?'SELECT * FROM google_calendar_events WHERE status != ? ORDER BY start_value':'SELECT * FROM google_calendar_events WHERE user_id = ? AND status != ? ORDER BY start_value').bind(...(user.role==='gestor'?['cancelled']:[user.id,'cancelled'])).all();
+    const combined=[...appointments.map(a=>({...a,clientName:data.clients.find(c=>c.id===a.clientId)?.name||'',caseTitle:data.cases.find(c=>c.id===a.caseId)?.title||'',responsibleName:data.users.find(u=>u.id===a.responsibleId)?.name||''})),...(googleRows.results||[]).map(row=>googleAppointment(row,data,user))];
+    return json({appointments:combined.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time))});
+  }
+  if(route==='/api/appointments'&&method==='POST'){
+    const b=await reqBody(),title=clean(b.title,180);if(title.length<3)return fail('Informe o titulo do compromisso.');if(!validDate(b.date)||!b.date||!/^[0-2]\d:[0-5]\d$/.test(b.time||''))return fail('Informe data e horario validos.');if(b.clientId&&!data.clients.some(c=>c.id===b.clientId))return fail('Selecione um cliente valido.');if(b.caseId&&!data.cases.some(c=>c.id===b.caseId))return fail('Selecione um processo valido.');
+    const responsible=activeUser(data,b.responsibleId)||user;if(user.role==='estagiario'&&responsible.id!==user.id)return fail('Estagiarios so podem agendar para si.',403);
+    const rec={id:id(),title,date:b.date,time:b.time,duration:Math.min(480,Math.max(15,Number(b.duration)||30)),type:['Audiencia','Atendimento','Reuniao','Prazo interno'].includes(b.type)?b.type:'Atendimento',clientId:b.clientId||'',caseId:b.caseId||'',responsibleId:responsible.id,notes:clean(b.notes,500),createdAt:new Date().toISOString()};data.appointments.push(rec);let googleSync=null;
+    try{googleSync=await writeAppointmentToGoogle(env,responsible.id,rec);}catch(error){googleSync={synced:false,error:clean(error.message,220)};}
+    await saveState(DB,state);return json({appointment:rec,googleSync},201);
+  }
+  const appointmentMatch=route.match(/^\/api\/appointments\/(.+)$/);
+  if(appointmentMatch&&['PATCH','DELETE'].includes(method)){
+    const appointmentId=decodeURIComponent(appointmentMatch[1]);
+    if(appointmentId.startsWith('google-')){
+      const eventId=appointmentId.slice(7),row=await DB.prepare('SELECT * FROM google_calendar_events WHERE user_id = ? AND event_id = ?').bind(user.id,eventId).first();
+      if(!row&&user.role!=='gestor')return fail('Compromisso nao encontrado.',404);
+      const ownerId=row?.user_id||user.id;if(user.role!=='gestor'&&ownerId!==user.id)return fail('Acesso negado.',403);
+      const ownerConnection=await DB.prepare('SELECT * FROM google_calendar_connections WHERE user_id = ?').bind(ownerId).first();if(!ownerConnection)return fail('A conta Google responsavel nao esta conectada.',409);
+      const accessToken=await googleAccessToken(env,ownerConnection);
+      if(method==='DELETE'){await googleApiRequest(accessToken,`/calendars/primary/events/${encodeURIComponent(eventId)}`,'DELETE');await DB.prepare('DELETE FROM google_calendar_events WHERE user_id = ? AND event_id = ?').bind(ownerId,eventId).run();return json({ok:true,googleSync:{synced:true}});}
+      const b=await reqBody(),title=clean(b.title,180);if(title.length<3||!validDate(b.date)||!/^[0-2]\d:[0-5]\d$/.test(b.time||''))return fail('Confira titulo, data e horario.');
+      const rec={id:appointmentId,title,date:b.date,time:b.time,duration:Math.min(480,Math.max(15,Number(b.duration)||30)),type:clean(b.type,60)||'Atendimento',notes:clean(b.notes,500)};
+      const payload=googleEventFromAppointment(rec);await googleApiRequest(accessToken,`/calendars/primary/events/${encodeURIComponent(eventId)}`,'PUT',payload);
+      const linked={...row,title,description:rec.notes,start_value:payload.start.dateTime,end_value:payload.end.dateTime,event_updated:new Date().toISOString()};
+      await DB.prepare('UPDATE google_calendar_events SET title = ?, description = ?, start_value = ?, end_value = ?, event_updated = ? WHERE user_id = ? AND event_id = ?').bind(linked.title,linked.description,linked.start_value,linked.end_value,linked.event_updated,ownerId,eventId).run();return json({appointment:{...googleAppointment(linked,data,user),type:rec.type},googleSync:{synced:true}});
+    }
+    const appointment=data.appointments.find(item=>item.id===appointmentId);if(!appointment)return fail('Compromisso nao encontrado.',404);
+    if(user.role!=='gestor'&&appointment.responsibleId!==user.id)return fail('Acesso negado.',403);
+    if(method==='DELETE'){if(appointment.googleEventId){try{await writeAppointmentToGoogle(env,appointment.responsibleId,appointment,'DELETE');}catch(error){return fail(`Nao foi possivel excluir no Google Calendar: ${clean(error.message,180)}`,502);}}data.appointments=data.appointments.filter(item=>item.id!==appointment.id);await saveState(DB,state);return json({ok:true,googleSync:{synced:!!appointment.googleEventId}});}
+    const b=await reqBody(),title=clean(b.title,180);if(title.length<3||!validDate(b.date)||!/^[0-2]\d:[0-5]\d$/.test(b.time||''))return fail('Confira titulo, data e horario.');
+    if(b.responsibleId&&b.responsibleId!==appointment.responsibleId)return fail('Para alterar o responsavel, crie um novo compromisso para a pessoa escolhida.');
+    appointment.title=title;appointment.date=b.date;appointment.time=b.time;appointment.duration=Math.min(480,Math.max(15,Number(b.duration)||30));appointment.type=clean(b.type,60)||'Atendimento';appointment.notes=clean(b.notes,500);
+    let googleSync={synced:false};try{googleSync=await writeAppointmentToGoogle(env,appointment.responsibleId,appointment,appointment.googleEventId?'PUT':'POST');}catch(error){googleSync={synced:false,error:clean(error.message,220)};}await saveState(DB,state);return json({appointment,googleSync});
+  }
   if(route==='/api/documents'&&method==='GET')return json({documents:data.documents.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(payloadForDoc)});
   if(route==='/api/documents'&&method==='POST'){const b=await reqBody(),title=clean(b.title,180);if(title.length<2)return fail('Informe o nome do documento.');if(!validDate(b.date)||!b.date)return fail('Informe a data do documento.');if(b.clientId&&!data.clients.some(c=>c.id===b.clientId))return fail('Selecione um cliente válido.');if(b.caseId&&!data.cases.some(c=>c.id===b.caseId))return fail('Selecione um processo válido.');const rec={id:id(),title,kind:clean(b.kind,60)||'Outro',date:b.date,clientId:b.clientId||'',caseId:b.caseId||'',reference:clean(b.reference,500),createdAt:new Date().toISOString()};data.documents.push(rec);await saveState(DB,state);return json({document:rec},201);}
   if(route==='/api/finance'&&method==='GET'){if(!managerOnly(user))return fail('O financeiro está disponível apenas para o perfil gestor.',403);const tx=data.transactions.slice().sort((a,b)=>b.date.localeCompare(a.date));const income=tx.filter(x=>x.type==='Receita').reduce((s,x)=>s+x.amountCents,0),expenses=tx.filter(x=>x.type==='Despesa').reduce((s,x)=>s+x.amountCents,0);return json({transactions:tx.map(x=>({...x,clientName:data.clients.find(c=>c.id===x.clientId)?.name||'',caseTitle:data.cases.find(c=>c.id===x.caseId)?.title||''})),income,expenses,balance:income-expenses});}
@@ -184,6 +391,7 @@ async function sha256(value) { return hex(await crypto.subtle.digest('SHA-256', 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === '/api/integrations/google/callback' && request.method === 'GET') return await handleGoogleCallback(request, env);
     if (!url.pathname.startsWith('/api/')) { const asset = await env.ASSETS.fetch(request); const headers = new Headers(asset.headers); headers.set('X-Content-Type-Options', 'nosniff'); headers.set('Referrer-Policy', 'no-referrer'); headers.set('X-Frame-Options', 'DENY'); headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"); return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers }); }
     try { return await handleApi(request, env); }
     catch (error) {
@@ -198,10 +406,20 @@ export default {
     }
   },
   async scheduled(controller, env, ctx) {
-    if (env.DATAJUD_SYNC_ENABLED !== 'true' || !env.DATAJUD_API_KEY) return;
     ctx.waitUntil((async () => {
-      const state = await loadState(env.DB);
-      await syncDataJud(env, state);
+      if (env.DATAJUD_SYNC_ENABLED === 'true' && env.DATAJUD_API_KEY) {
+        const state = await loadState(env.DB);
+        await syncDataJud(env, state);
+      }
+      if (googleConfigured(env)) {
+        const connections = await env.DB.prepare('SELECT user_id FROM google_calendar_connections').all();
+        for (const item of connections.results || []) {
+          const connection = await env.DB.prepare('SELECT * FROM google_calendar_connections WHERE user_id = ?').bind(item.user_id).first();
+          if (!connection) continue;
+          try { const state = await loadState(env.DB); await syncGoogleCalendar(env, state, item.user_id, connection); }
+          catch (error) { await env.DB.prepare('UPDATE google_calendar_connections SET last_sync_error = ? WHERE user_id = ?').bind(clean(error.message, 300), item.user_id).run(); }
+        }
+      }
     })());
   }
 };
