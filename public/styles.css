@@ -30,3 +30,10 @@ html[data-theme="dark"]{color-scheme:dark;--bg:#131c1a;--surface:#1b2724;--surfa
 .agenda-time-axis span:first-child{transform:none}
 .agenda-time-axis span:last-child{transform:translateY(-100%)}
 @media(max-width:760px){.agenda-time-head,.agenda-all-day-row{padding-right:15px}.agenda-time-body{height:780px}}
+
+/* Keep each weekday track exactly aligned between the header and time grid. */
+.agenda-time-head-days,.agenda-time-columns{grid-template-columns:repeat(7,minmax(0,1fr));width:100%;min-width:0}
+.agenda-time-day-head,.agenda-time-column{min-width:0}
+.agenda-time-columns{overflow:hidden}
+@media(max-width:760px){.agenda-time-calendar{overflow-x:auto}.agenda-time-head-days,.agenda-time-columns{grid-template-columns:repeat(7,minmax(105px,1fr));width:auto;min-width:735px}.agenda-time-body{overflow-x:hidden}.agenda-time-head{min-width:783px}}
+.agenda-event[data-appointment-drag]{cursor:grab;user-select:none;touch-action:none}.agenda-event.agenda-dragging{opacity:.5;cursor:grabbing}
