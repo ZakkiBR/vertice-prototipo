@@ -76,7 +76,7 @@ async function syncDataJud(env, state) {
   await saveState(env.DB, state);
   return { enabled: true, eligible: eligible.length, checked, found, imported, notFound, noMovements, failed, errors, skipped };
 }
-function googleConfigured(env) { return !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REDIRECT_URI && env.GOOGLE_TOKEN_ENCRYPTION_KEY); }
+function googleConfigured(env) { return ['GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET','GOOGLE_REDIRECT_URI','GOOGLE_TOKEN_ENCRYPTION_KEY'].every(key => String(env[key] || '').trim().length > 0); }
 function decodeBase64(value) { return Uint8Array.from(atob(value), char => char.charCodeAt(0)); }
 function encodeBase64(value) { return btoa(String.fromCharCode(...new Uint8Array(value))); }
 async function googleEncryptionKey(env) {
@@ -112,12 +112,15 @@ async function handleGoogleCallback(request, env) {
     if (!row || row.expires_at < Date.now()) return redirect('invalid');
     await env.DB.prepare('DELETE FROM google_calendar_oauth_states WHERE state_hash = ?').bind(stateHash).run();
     const tokens = await googleTokenRequest({ code, client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, redirect_uri: env.GOOGLE_REDIRECT_URI, grant_type: 'authorization_code' });
-    const existing = await env.DB.prepare('SELECT refresh_token_encrypted FROM google_calendar_connections WHERE user_id = ?').bind(row.user_id).first();
+    const profileResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: `Bearer ${tokens.access_token}` }, signal: AbortSignal.timeout(10000) });
+    const profile = profileResponse.ok ? await profileResponse.json().catch(() => ({})) : {};
+    const accountEmail = profile.email_verified ? clean(profile.email, 180).toLowerCase() : '';
+    const existing = await env.DB.prepare('SELECT refresh_token_encrypted, account_email FROM google_calendar_connections WHERE user_id = ?').bind(row.user_id).first();
     const encryptedRefresh = tokens.refresh_token ? await encryptGoogleToken(env, tokens.refresh_token) : existing?.refresh_token_encrypted;
     if (!encryptedRefresh) return redirect('token_missing');
-    await env.DB.prepare(`INSERT INTO google_calendar_connections (user_id, refresh_token_encrypted, connected_at, last_synced_at, last_sync_count, last_sync_error)
-      VALUES (?, ?, ?, NULL, 0, NULL) ON CONFLICT(user_id) DO UPDATE SET refresh_token_encrypted=excluded.refresh_token_encrypted, connected_at=excluded.connected_at, last_sync_error=NULL`)
-      .bind(row.user_id, encryptedRefresh, new Date().toISOString()).run();
+    await env.DB.prepare(`INSERT INTO google_calendar_connections (user_id, refresh_token_encrypted, account_email, connected_at, last_synced_at, last_sync_count, last_sync_error)
+      VALUES (?, ?, ?, ?, NULL, 0, NULL) ON CONFLICT(user_id) DO UPDATE SET refresh_token_encrypted=excluded.refresh_token_encrypted, account_email=COALESCE(NULLIF(excluded.account_email, ''), google_calendar_connections.account_email), connected_at=excluded.connected_at, last_sync_error=NULL`)
+      .bind(row.user_id, encryptedRefresh, accountEmail || existing?.account_email || '', new Date().toISOString()).run();
     return redirect('connected');
   } catch (error) {
     console.error('Google Calendar callback failed', error instanceof Error ? error.message : String(error));
@@ -298,8 +301,9 @@ async function handleApi(request, env) {
     return json(result);
   }
   if (route === '/api/integrations/google/status' && method === 'GET') {
-    const connection = await DB.prepare('SELECT connected_at, last_synced_at, last_sync_count, last_sync_error FROM google_calendar_connections WHERE user_id = ?').bind(user.id).first();
-    return json({ configured: googleConfigured(env), connected: !!connection, lastSyncedAt: connection?.last_synced_at || null, lastSyncCount: connection?.last_sync_count || 0, lastError: connection?.last_sync_error || null, redirectUri: env.GOOGLE_REDIRECT_URI || '' });
+    const connection = await DB.prepare('SELECT account_email, connected_at, last_synced_at, last_sync_count, last_sync_error FROM google_calendar_connections WHERE user_id = ?').bind(user.id).first();
+    const missingConfig = ['GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET','GOOGLE_REDIRECT_URI','GOOGLE_TOKEN_ENCRYPTION_KEY'].filter(key => !String(env[key] || '').trim());
+    return json({ configured: missingConfig.length === 0, missingConfig, connected: !!connection, accountEmail: connection?.account_email || null, lastSyncedAt: connection?.last_synced_at || null, lastSyncCount: connection?.last_sync_count || 0, lastError: connection?.last_sync_error || null });
   }
   if (route === '/api/integrations/google/connect' && method === 'GET') {
     if (!googleConfigured(env)) return fail('Integração Google ainda não configurada no Cloudflare.', 503);
@@ -307,7 +311,7 @@ async function handleApi(request, env) {
     const stateValue = token(32), stateHash = await sha256(stateValue);
     await DB.prepare('INSERT INTO google_calendar_oauth_states (state_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').bind(stateHash, user.id, Date.now() + 10 * 60 * 1000, new Date().toISOString()).run();
     const authorization = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-    authorization.search = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, redirect_uri: env.GOOGLE_REDIRECT_URI, response_type: 'code', scope: 'https://www.googleapis.com/auth/calendar.events', access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true', state: stateValue }).toString();
+    authorization.search = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, redirect_uri: env.GOOGLE_REDIRECT_URI, response_type: 'code', scope: 'openid email https://www.googleapis.com/auth/calendar.events', access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true', state: stateValue }).toString();
     return Response.redirect(authorization.toString(), 302);
   }
   if (route === '/api/integrations/google/sync' && method === 'POST') {
