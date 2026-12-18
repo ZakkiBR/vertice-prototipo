@@ -22,10 +22,20 @@ async function passwordHash(password, salt = crypto.getRandomValues(new Uint8Arr
   return { salt: hex(salt), hash: hex(derived) };
 }
 async function checkPassword(password, user) { return equal((await passwordHash(password, unhex(user.salt))).hash, user.hash); }
+function base32Encode(bytes) { const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let output='',buffer=0,bits=0;for(const byte of bytes){buffer=(buffer<<8)|byte;bits+=8;while(bits>=5){output+=alphabet[(buffer>>(bits-5))&31];bits-=5;}}if(bits)output+=alphabet[(buffer<<(5-bits))&31];return output; }
+function base32Decode(value) { const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let output=[],buffer=0,bits=0;for(const char of String(value||'').toUpperCase().replace(/=|\s/g,'')){const index=alphabet.indexOf(char);if(index<0)throw new Error('Segredo MFA invalido.');buffer=(buffer<<5)|index;bits+=5;if(bits>=8){output.push((buffer>>(bits-8))&255);bits-=8;}}return new Uint8Array(output); }
+async function mfaEncryptionKey(env) { const raw=decodeBase64(env.VERTICE_MFA_ENCRYPTION_KEY||'');if(raw.length!==32)throw new Error('Configure VERTICE_MFA_ENCRYPTION_KEY como segredo Base64 de 32 bytes no Cloudflare.');return crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt']); }
+async function encryptMfaSecret(env,value) { const iv=crypto.getRandomValues(new Uint8Array(12)),key=await mfaEncryptionKey(env),encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(value));return `${encodeBase64(iv)}.${encodeBase64(encrypted)}`; }
+async function decryptMfaSecret(env,value) { const [ivText,dataText]=String(value||'').split('.');if(!ivText||!dataText)throw new Error('Segredo MFA armazenado invalido.');const key=await mfaEncryptionKey(env),plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:decodeBase64(ivText)},key,decodeBase64(dataText));return new TextDecoder().decode(plain); }
+async function totpCode(secret,time=Date.now()) { const counter=BigInt(Math.floor(time/30000)),message=new Uint8Array(8);for(let i=7,n=counter;i>=0;i--){message[i]=Number(n&255n);n>>=8n;}const key=await crypto.subtle.importKey('raw',base32Decode(secret),{name:'HMAC',hash:'SHA-1'},false,['sign']),digest=new Uint8Array(await crypto.subtle.sign('HMAC',key,message)),offset=digest[digest.length-1]&15,value=((digest[offset]&127)<<24)|(digest[offset+1]<<16)|(digest[offset+2]<<8)|digest[offset+3];return String(value%1000000).padStart(6,'0'); }
+async function verifyTotp(secret,code) { const value=String(code||'').replace(/\s/g,'');if(!/^\d{6}$/.test(value))return false;for(const offset of [-30000,0,30000])if(equal(await totpCode(secret,Date.now()+offset),value))return true;return false; }
+async function verifyMfaCredential(env,user,code) { if(user.mfaSecretEncrypted){try{if(await verifyTotp(await decryptMfaSecret(env,user.mfaSecretEncrypted),code))return true;}catch{}}const hash=await sha256(String(code||'').trim().toUpperCase());const codes=Array.isArray(user.mfaRecoveryHashes)?user.mfaRecoveryHashes:[],index=codes.indexOf(hash);if(index<0)return false;codes.splice(index,1);user.mfaRecoveryHashes=codes;return true; }
+async function createSession(DB,user,request) { const value=token(),csrfToken=token(24),sessionId=id(),createdAt=new Date().toISOString();await DB.prepare('INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at, session_id, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(await sha256(value),user.id,csrfToken,Date.now()+SESSION_TTL,createdAt,sessionId,clean(request.headers.get('CF-Connecting-IP'),80),clean(request.headers.get('User-Agent'),300)).run();return {value,csrf:csrfToken,sessionId}; }
 function normalizedRole(role) { return role === 'assistente' || role === 'controladoria' ? 'estagiario' : ['gestor','advogado','estagiario'].includes(role) ? role : 'estagiario'; }
 function publicUser(u) { return { id: u.id, name: u.name, email: u.email, role: normalizedRole(u.role), active: u.active }; }
 function parseCookies(header = '') { const out = {}; for (const item of header.split(';')) { const i = item.indexOf('='); if (i > 0) { try { out[item.slice(0, i).trim()] = decodeURIComponent(item.slice(i + 1).trim()); } catch {} } } return out; }
 function cookie(value, maxAge) { return `vertice_session=${encodeURIComponent(value)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`; }
+function challengeCookie(value, maxAge) { return `vertice_login_challenge=${encodeURIComponent(value)}; HttpOnly; Secure; SameSite=Strict; Path=/api/login; Max-Age=${maxAge}`; }
 function headersFor(req) { return { 'Set-Cookie': cookie('', 0), 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" }; }
 async function body(req) { const text = await req.text(); if (new TextEncoder().encode(text).length > BODY_LIMIT) throw Object.assign(new Error('A solicitação ficou muito grande.'), { status: 413 }); if (!text) return {}; try { return JSON.parse(text); } catch { throw Object.assign(new Error('Não foi possível ler os dados enviados.'), { status: 400 }); } }
 async function loadState(DB) { await DB.prepare("INSERT OR IGNORE INTO app_state (id, version, payload, updated_at) VALUES (1, 0, ?, ?)").bind(JSON.stringify(EMPTY), new Date().toISOString()).run(); const row = await DB.prepare('SELECT version, payload FROM app_state WHERE id = 1').first(); const data = { ...EMPTY, ...JSON.parse(row.payload) }; data.users = data.users.map(u => ({ ...u, role: normalizedRole(u.role) })); return { version: row.version, data }; }
@@ -257,7 +267,7 @@ async function handleApi(request, env) {
   const cookieToken = parseCookies(request.headers.get('cookie') || '').vertice_session;
   let session = null, user = null;
   if (cookieToken) {
-    session = await DB.prepare('SELECT token_hash, user_id, csrf_token, expires_at FROM sessions WHERE token_hash = ?').bind(await sha256(cookieToken)).first();
+    session = await DB.prepare('SELECT token_hash, user_id, csrf_token, expires_at, session_id, created_at, ip_address, user_agent FROM sessions WHERE token_hash = ?').bind(await sha256(cookieToken)).first();
     if (session && session.expires_at > Date.now()) user = data.users.find(u => u.id === session.user_id && u.active) || null;
     if (!user && session) { await DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(session.token_hash).run(); session = null; }
   }
@@ -281,8 +291,8 @@ async function handleApi(request, env) {
     if (password.length < 12 || password.length > 200) return fail('A senha precisa ter pelo menos 12 caracteres.'); if (!equal(password, b.confirmPassword)) return fail('As senhas não são iguais.');
     const userNew = { id: id(), name, email: mail, role: 'gestor', active: true, mustChangePassword: false, ...await passwordHash(password), createdAt: new Date().toISOString() };
     data.users.push(userNew); await saveState(DB, state);
-    const t = token(), csrfToken = token(24); await DB.prepare('INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)').bind(await sha256(t), userNew.id, csrfToken, Date.now() + SESSION_TTL, new Date().toISOString()).run();
-    return json({ user: publicUser(userNew), csrf: csrfToken, mustChangePassword: false }, 201, { 'Set-Cookie': cookie(t, SESSION_TTL / 1000) });
+    const newSession=await createSession(DB,userNew,request);
+    return json({ user: publicUser(userNew), csrf: newSession.csrf, mustChangePassword: false }, 201, { 'Set-Cookie': cookie(newSession.value, SESSION_TTL / 1000) });
   }
   if (route === '/api/login' && method === 'POST') {
     if (request.headers.get('origin') && request.headers.get('origin') !== url.origin) return fail('Origem da solicitação não permitida.', 403);
@@ -292,8 +302,21 @@ async function handleApi(request, env) {
     const found = data.users.find(u => u.email === mail && u.active); const valid = found && typeof b.password === 'string' && await checkPassword(b.password, found);
     if (!valid) { const n = (attempts?.attempts || 0) + 1, until = n >= 5 ? Date.now() + 10 * 60 * 1000 : 0; await DB.prepare('INSERT INTO login_attempts (attempt_key, attempts, blocked_until, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(attempt_key) DO UPDATE SET attempts=excluded.attempts, blocked_until=excluded.blocked_until, updated_at=excluded.updated_at').bind(key, until ? 0 : n, until, Date.now()).run(); return fail('E-mail ou senha não conferem.', 401); }
     await DB.prepare('DELETE FROM login_attempts WHERE attempt_key = ?').bind(key).run();
-    const t = token(), csrfToken = token(24); await DB.prepare('INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)').bind(await sha256(t), found.id, csrfToken, Date.now() + SESSION_TTL, new Date().toISOString()).run();
-    return json({ user: publicUser(found), csrf: csrfToken, mustChangePassword: found.mustChangePassword }, 200, { 'Set-Cookie': cookie(t, SESSION_TTL / 1000) });
+    if(found.mfaEnabled){await DB.prepare('DELETE FROM login_challenges WHERE expires_at < ?').bind(Date.now()).run();const challenge=token(32);await DB.prepare('INSERT INTO login_challenges (challenge_hash,user_id,attempts,expires_at,created_at) VALUES (?,?,0,?,?)').bind(await sha256(challenge),found.id,Date.now()+5*60*1000,new Date().toISOString()).run();return json({mfaRequired:true},200,{'Set-Cookie':challengeCookie(challenge,300)});}
+    const newSession=await createSession(DB,found,request);
+    return json({ user: publicUser(found), csrf: newSession.csrf, mustChangePassword: found.mustChangePassword }, 200, { 'Set-Cookie': cookie(newSession.value, SESSION_TTL / 1000) });
+  }
+  if (route === '/api/login/mfa' && method === 'POST') {
+    if (request.headers.get('origin') && request.headers.get('origin') !== url.origin) return fail('Origem da solicitacao nao permitida.',403);
+    const challengeValue=parseCookies(request.headers.get('cookie')||'').vertice_login_challenge;
+    if(!challengeValue)return fail('A etapa de verificacao expirou. Entre novamente.',401);
+    const challengeHash=await sha256(challengeValue),challenge=await DB.prepare('SELECT challenge_hash,user_id,attempts,expires_at FROM login_challenges WHERE challenge_hash=?').bind(challengeHash).first();
+    if(!challenge||challenge.expires_at<Date.now()){if(challenge)await DB.prepare('DELETE FROM login_challenges WHERE challenge_hash=?').bind(challengeHash).run();return fail('A etapa de verificacao expirou. Entre novamente.',401);}
+    const found=data.users.find(item=>item.id===challenge.user_id&&item.active);if(!found){await DB.prepare('DELETE FROM login_challenges WHERE challenge_hash=?').bind(challengeHash).run();return fail('E-mail ou codigo nao conferem.',401);}
+    const b=await reqBody(),before=JSON.stringify(found.mfaRecoveryHashes||[]),valid=await verifyMfaCredential(env,found,b.code);
+    if(!valid){const attempts=challenge.attempts+1;if(attempts>=5)await DB.prepare('DELETE FROM login_challenges WHERE challenge_hash=?').bind(challengeHash).run();else await DB.prepare('UPDATE login_challenges SET attempts=? WHERE challenge_hash=?').bind(attempts,challengeHash).run();return fail('Codigo incorreto. Confira o aplicativo autenticador ou o codigo de recuperacao.',401);}
+    await DB.prepare('DELETE FROM login_challenges WHERE challenge_hash=?').bind(challengeHash).run();if(before!==JSON.stringify(found.mfaRecoveryHashes||[]))await saveState(DB,state);const newSession=await createSession(DB,found,request);
+    const response=json({user:publicUser(found),csrf:newSession.csrf,mustChangePassword:found.mustChangePassword},200,{'Set-Cookie':cookie(newSession.value,SESSION_TTL/1000)});response.headers.append('Set-Cookie',challengeCookie('',0));return response;
   }
   if (route === '/api/session' && method === 'GET') return json(user ? { user: publicUser(user), csrf: session.csrf_token, mustChangePassword: user.mustChangePassword } : { user: null });
   if (!user) return fail('Entre novamente para continuar.', 401);
@@ -301,9 +324,35 @@ async function handleApi(request, env) {
   if (route === '/api/logout' && method === 'POST') { await DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(session.token_hash).run(); return json({ ok: true }, 200, { 'Set-Cookie': cookie('', 0) }); }
   if (route === '/api/password' && method === 'POST') {
     const b = await reqBody(), password = String(b.newPassword || ''); if (password.length < 12 || password.length > 200) return fail('A nova senha deve ter pelo menos 12 caracteres.'); if (!equal(password, b.confirmPassword)) return fail('As senhas não são iguais.');
-    Object.assign(user, await passwordHash(password), { mustChangePassword: false }); await saveState(DB, state); return json({ ok: true, user: publicUser(user) });
+    Object.assign(user, await passwordHash(password), { mustChangePassword: false }); await saveState(DB, state); await DB.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').bind(user.id,session.token_hash).run(); await DB.prepare('DELETE FROM login_challenges WHERE user_id = ?').bind(user.id).run(); return json({ ok: true, user: publicUser(user), revokedOtherSessions: true });
   }
   if (user.mustChangePassword) return fail('Troque a senha temporária antes de continuar.', 403);
+
+  if (route === '/api/security/mfa/status' && method === 'GET') return json({ encryptionConfigured: !!String(env.VERTICE_MFA_ENCRYPTION_KEY || '').trim(), enabled: !!user.mfaEnabled, recoveryCodesRemaining: (user.mfaRecoveryHashes || []).length });
+  if (route === '/api/security/mfa/setup' && method === 'POST') {
+    if (user.mfaEnabled) return fail('A verificacao em duas etapas ja esta ativa.',409);
+    try { await mfaEncryptionKey(env); } catch (error) { return fail(error.message,503); }
+    const secret=base32Encode(crypto.getRandomValues(new Uint8Array(20))),encrypted=await encryptMfaSecret(env,secret),label=encodeURIComponent(`${user.email} (Vertice)`),issuer=encodeURIComponent('Vertice Gestao Juridica'),uri=`otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+    user.mfaPendingSecretEncrypted=encrypted;user.mfaPendingExpiresAt=Date.now()+10*60*1000;await saveState(DB,state);return json({secret,otpauthUri:uri,expiresInSeconds:600});
+  }
+  if (route === '/api/security/mfa/enable' && method === 'POST') {
+    if (user.mfaEnabled) return fail('A verificacao em duas etapas ja esta ativa.',409);
+    if (!user.mfaPendingSecretEncrypted || user.mfaPendingExpiresAt < Date.now()) return fail('Inicie novamente a configuracao do segundo fator.',409);
+    const b=await reqBody(),secret=await decryptMfaSecret(env,user.mfaPendingSecretEncrypted);if(!await verifyTotp(secret,b.code))return fail('Codigo incorreto. Confira o aplicativo autenticador e tente novamente.',400);
+    const rawCodes=Array.from({length:10},()=>token(8).replace(/[-_]/g,'').slice(0,10).toUpperCase()),hashes=await Promise.all(rawCodes.map(code=>sha256(code)));
+    user.mfaEnabled=true;user.mfaSecretEncrypted=user.mfaPendingSecretEncrypted;user.mfaRecoveryHashes=hashes;delete user.mfaPendingSecretEncrypted;delete user.mfaPendingExpiresAt;await saveState(DB,state);return json({ok:true,recoveryCodes:rawCodes});
+  }
+  if (route === '/api/security/mfa/disable' && method === 'POST') {
+    const b=await reqBody();if(!user.mfaEnabled)return fail('A verificacao em duas etapas ja esta desativada.',409);if(!await checkPassword(String(b.password||''),user))return fail('Senha incorreta.',401);
+    let secret;try{secret=await decryptMfaSecret(env,user.mfaSecretEncrypted);}catch(error){return fail(error.message,503);}if(!await verifyTotp(secret,b.code))return fail('Codigo do aplicativo incorreto.',401);
+    delete user.mfaEnabled;delete user.mfaSecretEncrypted;delete user.mfaRecoveryHashes;delete user.mfaPendingSecretEncrypted;delete user.mfaPendingExpiresAt;await saveState(DB,state);return json({ok:true});
+  }
+  if (route === '/api/security/sessions' && method === 'GET') {
+    const rows=await DB.prepare('SELECT session_id,created_at,expires_at,ip_address,user_agent,token_hash FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC').bind(user.id,Date.now()).all();return json({sessions:(rows.results||[]).map(row=>({id:row.session_id,createdAt:row.created_at,expiresAt:row.expires_at,ipAddress:row.ip_address,userAgent:row.user_agent,current:row.token_hash===session.token_hash}))});
+  }
+  if (route === '/api/security/sessions/revoke-others' && method === 'POST') { await DB.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').bind(user.id,session.token_hash).run();await DB.prepare('DELETE FROM login_challenges WHERE user_id = ?').bind(user.id).run();return json({ok:true}); }
+  const revokeSession=route.match(/^\/api\/security\/sessions\/([A-Fa-f0-9-]+)$/);
+  if(revokeSession&&method==='DELETE'){const target=await DB.prepare('SELECT token_hash FROM sessions WHERE session_id = ? AND user_id = ?').bind(revokeSession[1],user.id).first();if(!target)return fail('Sessao nao encontrada.',404);if(target.token_hash===session.token_hash)return fail('Use Sair para encerrar a sessao atual.',400);await DB.prepare('DELETE FROM sessions WHERE session_id = ? AND user_id = ?').bind(revokeSession[1],user.id).run();return json({ok:true});}
 
   if (method === 'POST' && ['/api/tasks','/api/appointments','/api/documents'].includes(route)) {
     const requested = await request.clone().json().catch(() => ({}));
