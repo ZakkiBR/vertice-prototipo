@@ -230,6 +230,7 @@ async function renderPage(){
 }
 function wirePageActions(){
   const bindings=[['new-client','client'],['new-case','case'],['new-task','task'],['new-user','user'],['new-appointment','appointment'],['new-document','document'],['new-finance','finance']];for(const[action,type]of bindings){const button=$(`[data-action="${action}"]`);if(button)button.onclick=()=>openRecordModal(type);}
+  if(currentUser.role==='estagiario')$$('[data-action="new-client"],[data-action="new-document"]').forEach(button=>button.remove());
   const personFilter=$('#agendaPersonFilter');if(personFilter)personFilter.onchange=()=>{agendaState.personId=personFilter.value;renderPage();};
   $$('[data-agenda-view]').forEach(button=>button.onclick=()=>{agendaState.view=button.dataset.agendaView;renderPage();});
   $$('[data-agenda-shift]').forEach(button=>button.onclick=()=>{const amount=Number(button.dataset.agendaShift);agendaState.date=agendaState.view==='month'?agendaShiftMonth(agendaState.date,amount):agendaShift(agendaState.date,amount*(agendaState.view==='week'?7:1));renderPage();});
