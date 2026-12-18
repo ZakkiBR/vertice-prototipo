@@ -361,6 +361,29 @@ async function handleApi(request, env) {
     const names=new Map(data.users.map(item=>[item.id,item.name]));return json({events:(rows.results||[]).map(row=>({...row,actor_name:names.get(row.actor_user_id)||'Acesso sem sessao'}))});
   }
 
+  if(route==='/api/privacy/requests'&&method==='GET'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode consultar solicitacoes de titulares.',403);
+    const rows=await DB.prepare('SELECT * FROM privacy_requests ORDER BY received_at DESC LIMIT 300').all();return json({requests:(rows.results||[]).map(row=>({...row,history:JSON.parse(row.history_json||'[]')}))});
+  }
+  if(route==='/api/privacy/requests'&&method==='POST'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode registrar solicitacoes.',403);
+    const b=await reqBody(),client=b.clientId?data.clients.find(item=>item.id===b.clientId):null;if(b.clientId&&!client)return fail('Cliente nao encontrado.',404);
+    const types=['Acesso/exportacao','Correcao','Eliminacao','Informacao','Outro'];if(!types.includes(b.requestType))return fail('Selecione o tipo de solicitacao.');
+    const subjectName=clean(b.subjectName||client?.name,140),subjectEmail=email(b.subjectEmail||client?.email||'');if(subjectName.length<2)return fail('Informe o nome do titular.');if(subjectEmail&&!validEmail(subjectEmail))return fail('Confira o e-mail informado.');const description=clean(b.description,1600);if(description.length<5)return fail('Descreva a solicitacao recebida.');
+    const now=new Date().toISOString(),record={id:id(),client_id:client?.id||'',subject_name:subjectName,subject_email:subjectEmail,request_type:b.requestType,description,status:'Recebida',received_at:now,updated_at:now,requested_by_id:user.id,resolution_note:'',history_json:JSON.stringify([{status:'Recebida',changedAt:now,changedById:user.id,note:'Solicitacao registrada'}])};
+    await DB.prepare('INSERT INTO privacy_requests (id,client_id,subject_name,subject_email,request_type,description,status,received_at,updated_at,requested_by_id,resolution_note,history_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').bind(record.id,record.client_id,record.subject_name,record.subject_email,record.request_type,record.description,record.status,record.received_at,record.updated_at,record.requested_by_id,record.resolution_note,record.history_json).run();return json({request:{...record,history:JSON.parse(record.history_json)}},201);
+  }
+  const privacyRequestMatch=route.match(/^\/api\/privacy\/requests\/([A-Fa-f0-9-]+)$/);
+  if(privacyRequestMatch&&method==='PATCH'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode atualizar solicitacoes.',403);const row=await DB.prepare('SELECT * FROM privacy_requests WHERE id=?').bind(privacyRequestMatch[1]).first();if(!row)return fail('Solicitacao nao encontrada.',404);
+    const b=await reqBody(),statuses=['Recebida','Em analise','Aguardando titular','Atendida','Parcialmente atendida','Indeferida'];if(!statuses.includes(b.status))return fail('Selecione uma situacao valida.');const note=clean(b.resolutionNote,1600);if(['Atendida','Parcialmente atendida','Indeferida'].includes(b.status)&&note.length<5)return fail('Registre a providencia ou justificativa da decisao.');const now=new Date().toISOString(),history=JSON.parse(row.history_json||'[]');history.push({status:b.status,changedAt:now,changedById:user.id,note});await DB.prepare('UPDATE privacy_requests SET status=?,updated_at=?,resolution_note=?,history_json=? WHERE id=?').bind(b.status,now,note,JSON.stringify(history),row.id).run();return json({ok:true});
+  }
+  const privacyExportMatch=route.match(/^\/api\/privacy\/export\/([A-Fa-f0-9-]+)$/);
+  if(privacyExportMatch&&method==='GET'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode preparar uma exportacao de dados.',403);const client=data.clients.find(item=>item.id===privacyExportMatch[1]);if(!client)return fail('Cliente nao encontrado.',404);const cases=data.cases.filter(item=>item.clientId===client.id),caseIds=new Set(cases.map(item=>item.id));
+    return json({exportedAt:new Date().toISOString(),reviewBeforeDelivery:true,reviewWarning:'Revise informacoes de terceiros, sigilo profissional, documentos e dados que nao devam ser entregues. Este arquivo nao e enviado automaticamente ao titular.',client,cases,tasks:data.tasks.filter(item=>item.clientId===client.id||caseIds.has(item.caseId)),documents:data.documents.filter(item=>item.clientId===client.id||caseIds.has(item.caseId)),appointments:data.appointments.filter(item=>item.clientId===client.id||caseIds.has(item.caseId)),financialEntries:data.transactions.filter(item=>item.clientId===client.id||caseIds.has(item.caseId))});
+  }
+
   if (method === 'POST' && ['/api/tasks','/api/appointments','/api/documents'].includes(route)) {
     const requested = await request.clone().json().catch(() => ({}));
     const linkedCase = requested.caseId ? data.cases.find(item => item.id === requested.caseId) : null;
