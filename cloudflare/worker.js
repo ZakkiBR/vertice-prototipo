@@ -354,6 +354,13 @@ async function handleApi(request, env) {
   const revokeSession=route.match(/^\/api\/security\/sessions\/([A-Fa-f0-9-]+)$/);
   if(revokeSession&&method==='DELETE'){const target=await DB.prepare('SELECT token_hash FROM sessions WHERE session_id = ? AND user_id = ?').bind(revokeSession[1],user.id).first();if(!target)return fail('Sessao nao encontrada.',404);if(target.token_hash===session.token_hash)return fail('Use Sair para encerrar a sessao atual.',400);await DB.prepare('DELETE FROM sessions WHERE session_id = ? AND user_id = ?').bind(revokeSession[1],user.id).run();return json({ok:true});}
 
+  if (route === '/api/audit-logs' && method === 'GET') {
+    if(!managerOnly(user))return fail('Apenas uma pessoa gestora pode consultar a trilha de auditoria.',403);
+    const limit=Math.max(1,Math.min(200,Number(url.searchParams.get('limit'))||100)),before=url.searchParams.get('before');
+    const rows=before?await DB.prepare('SELECT id,actor_user_id,action,resource,entity_id,occurred_at,source_ip,user_agent,outcome,event_hash FROM audit_logs WHERE occurred_at < ? ORDER BY occurred_at DESC LIMIT ?').bind(before,limit).all():await DB.prepare('SELECT id,actor_user_id,action,resource,entity_id,occurred_at,source_ip,user_agent,outcome,event_hash FROM audit_logs ORDER BY occurred_at DESC LIMIT ?').bind(limit).all();
+    const names=new Map(data.users.map(item=>[item.id,item.name]));return json({events:(rows.results||[]).map(row=>({...row,actor_name:names.get(row.actor_user_id)||'Acesso sem sessao'}))});
+  }
+
   if (method === 'POST' && ['/api/tasks','/api/appointments','/api/documents'].includes(route)) {
     const requested = await request.clone().json().catch(() => ({}));
     const linkedCase = requested.caseId ? data.cases.find(item => item.id === requested.caseId) : null;
@@ -465,12 +472,34 @@ async function handleApi(request, env) {
 }
 
 async function sha256(value) { return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))); }
+async function recordAuditEvent(DB, event) {
+  const row={id:id(),actor_user_id:event.actorUserId||null,action:event.action,resource:event.resource,entity_id:event.entityId||null,occurred_at:new Date().toISOString(),source_ip:clean(event.ip,80),user_agent:clean(event.userAgent,300),outcome:Number(event.outcome)||0};
+  row.event_hash=await sha256(JSON.stringify(row));
+  await DB.prepare('INSERT INTO audit_logs (id,actor_user_id,action,resource,entity_id,occurred_at,source_ip,user_agent,outcome,event_hash) VALUES (?,?,?,?,?,?,?,?,?,?)').bind(row.id,row.actor_user_id,row.action,row.resource,row.entity_id,row.occurred_at,row.source_ip,row.user_agent,row.outcome,row.event_hash).run();
+}
+function auditAction(method, path) {
+  if(path==='/api/login')return 'LOGIN';if(path==='/api/login/mfa')return 'LOGIN_MFA';if(path==='/api/logout')return 'LOGOUT';
+  return ({GET:'READ',POST:'CREATE',PUT:'UPDATE',PATCH:'UPDATE',DELETE:'DELETE'})[method]||'REQUEST';
+}
+function auditResource(path) { return path.replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}/gi,'/:id').replace(/\/google-[^/]+/g,'/:external-event').slice(0,180); }
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/integrations/google/callback' && request.method === 'GET') return await handleGoogleCallback(request, env);
+    if (url.pathname === '/api/integrations/google/callback' && request.method === 'GET') {
+      let actorUserId=null;try{const stateValue=url.searchParams.get('state');if(stateValue){const oauthState=await env.DB.prepare('SELECT user_id FROM google_calendar_oauth_states WHERE state_hash = ?').bind(await sha256(stateValue)).first();actorUserId=oauthState?.user_id||null;}}catch{}
+      const response=await handleGoogleCallback(request,env);try{await recordAuditEvent(env.DB,{actorUserId,action:'GOOGLE_OAUTH_CALLBACK',resource:'/api/integrations/google/callback',ip:request.headers.get('CF-Connecting-IP'),userAgent:request.headers.get('User-Agent'),outcome:response.status});}catch(error){console.error('Audit event could not be persisted',{path:url.pathname,message:error instanceof Error?error.message:String(error)});}return response;
+    }
     if (!url.pathname.startsWith('/api/')) { const asset = await env.ASSETS.fetch(request); const headers = new Headers(asset.headers); headers.set('X-Content-Type-Options', 'nosniff'); headers.set('Referrer-Policy', 'no-referrer'); headers.set('X-Frame-Options', 'DENY'); headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"); return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers }); }
-    try { return await handleApi(request, env); }
+    try {
+      let actorUserId=null;
+      try { const sessionToken=parseCookies(request.headers.get('cookie')||'').vertice_session;if(sessionToken){const current=await env.DB.prepare('SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?').bind(await sha256(sessionToken),Date.now()).first();actorUserId=current?.user_id||null;} } catch {}
+      const response=await handleApi(request, env);
+      try {
+        if(!actorUserId&&response.status<400&&['/api/login','/api/login/mfa','/api/setup'].includes(url.pathname)){const result=await response.clone().json().catch(()=>null);actorUserId=result?.user?.id||null;}
+        await recordAuditEvent(env.DB,{actorUserId,action:auditAction(request.method,url.pathname),resource:auditResource(url.pathname),entityId:url.pathname.match(/[0-9a-f]{8}-[0-9a-f-]{27,}/i)?.[0]||'',ip:request.headers.get('CF-Connecting-IP'),userAgent:request.headers.get('User-Agent'),outcome:response.status});
+      } catch(error) { console.error('Audit event could not be persisted', { path:url.pathname, message:error instanceof Error?error.message:String(error) }); }
+      return response;
+    }
     catch (error) {
       if (!error?.status || error.status >= 500) {
         console.error('Vértice API internal error', {
