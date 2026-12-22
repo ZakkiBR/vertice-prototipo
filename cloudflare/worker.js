@@ -272,6 +272,7 @@ async function handleApi(request, env) {
     if (!user && session) { await DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(session.token_hash).run(); session = null; }
   }
   const reqBody = async () => readBody(request);
+  const activePreservation = async (entityType, entityId) => DB.prepare('SELECT record_label,reason FROM preservation_holds WHERE entity_type = ? AND entity_id = ? AND released_at IS NULL LIMIT 1').bind(entityType,entityId).first();
   const requireAuth = () => user ? null : fail('Entre novamente para continuar.', 401);
   const csrf = () => {
     if (!session || !equal(request.headers.get('x-csrf-token') || '', session.csrf_token)) return fail('Sessão expirada ou solicitação inválida. Atualize a página e tente novamente.', 403);
@@ -376,6 +377,7 @@ async function handleApi(request, env) {
     const holds=(holdRows.results||[]).map(row=>({...row,created_by_name:names.get(row.created_by_id)||'Conta desativada',released_by_name:names.get(row.released_by_id)||''}));
     const definitions=[['client','Cliente','clients','name'],['case','Processo','cases','title'],['task','Tarefa','tasks','title'],['document','Documento','documents','name'],['appointment','Compromisso','appointments','title'],['transaction','Lancamento financeiro','transactions','description']];
     const holdCandidates=definitions.flatMap(([entityType,label,source,key])=>(data[source]||[]).map(record=>({entityType,id:record.id,label:clean(record[key]||record.name||record.title||record.description||record.id,180),typeLabel:label})));
+    const googleRows=await DB.prepare('SELECT user_id,event_id,title FROM google_calendar_events WHERE status != ?').bind('cancelled').all();for(const row of googleRows.results||[])holdCandidates.push({entityType:'appointment',id:'google-'+row.event_id,label:clean(row.title||row.event_id,180),typeLabel:'Compromisso Google'});
     return json({policies,holds,holdCandidates});
   }
   const retentionPolicyMatch=route.match(/^\/api\/privacy\/retention\/([\w-]+)$/);
@@ -497,7 +499,7 @@ async function handleApi(request, env) {
       const ownerId=row?.user_id||user.id;if(user.role!=='gestor'&&ownerId!==user.id)return fail('Acesso negado.',403);
       const ownerConnection=await DB.prepare('SELECT * FROM google_calendar_connections WHERE user_id = ?').bind(ownerId).first();if(!ownerConnection)return fail('A conta Google responsavel nao esta conectada.',409);
       const accessToken=await googleAccessToken(env,ownerConnection);
-      if(method==='DELETE'){await googleApiRequest(accessToken,`/calendars/primary/events/${encodeURIComponent(eventId)}`,'DELETE');await DB.prepare('DELETE FROM google_calendar_events WHERE user_id = ? AND event_id = ?').bind(ownerId,eventId).run();return json({ok:true,googleSync:{synced:true}});}
+      if(method==='DELETE'){const preservation=await activePreservation('appointment',appointmentId);if(preservation)return fail('Este compromisso esta sob preservacao e nao pode ser excluido. Consulte a gestao antes de prosseguir.',409);await googleApiRequest(accessToken,`/calendars/primary/events/${encodeURIComponent(eventId)}`,'DELETE');await DB.prepare('DELETE FROM google_calendar_events WHERE user_id = ? AND event_id = ?').bind(ownerId,eventId).run();return json({ok:true,googleSync:{synced:true}});}
       const b=await reqBody(),title=clean(b.title,180);if(title.length<3||!validDate(b.date)||!/^[0-2]\d:[0-5]\d$/.test(b.time||''))return fail('Confira titulo, data e horario.');
       const rec={id:appointmentId,title,date:b.date,time:b.time,duration:Math.min(480,Math.max(15,Number(b.duration)||30)),type:clean(b.type,60)||'Atendimento',notes:clean(b.notes,500)};
       const payload=googleEventFromAppointment(rec);await googleApiRequest(accessToken,`/calendars/primary/events/${encodeURIComponent(eventId)}`,'PUT',payload);
@@ -506,7 +508,7 @@ async function handleApi(request, env) {
     }
     const appointment=data.appointments.find(item=>item.id===appointmentId);if(!appointment)return fail('Compromisso nao encontrado.',404);
     if(user.role!=='gestor'&&appointment.responsibleId!==user.id)return fail('Acesso negado.',403);
-    if(method==='DELETE'){if(appointment.googleEventId&&googleConfigured(env)){try{await writeAppointmentToGoogle(env,appointment.responsibleId,appointment,'DELETE');}catch(error){return fail(`Nao foi possivel excluir no Google Calendar: ${clean(error.message,180)}`,502);}}data.appointments=data.appointments.filter(item=>item.id!==appointment.id);await saveState(DB,state);return json({ok:true,googleSync:{synced:!!appointment.googleEventId&&googleConfigured(env)}});}
+    if(method==='DELETE'){const preservation=await activePreservation('appointment',appointment.id);if(preservation)return fail('Este compromisso esta sob preservacao e nao pode ser excluido. Consulte a gestao antes de prosseguir.',409);if(appointment.googleEventId&&googleConfigured(env)){try{await writeAppointmentToGoogle(env,appointment.responsibleId,appointment,'DELETE');}catch(error){return fail(`Nao foi possivel excluir no Google Calendar: ${clean(error.message,180)}`,502);}}data.appointments=data.appointments.filter(item=>item.id!==appointment.id);await saveState(DB,state);return json({ok:true,googleSync:{synced:!!appointment.googleEventId&&googleConfigured(env)}});}
     const b=await reqBody(),title=clean(b.title,180);if(title.length<3||!validDate(b.date)||!/^[0-2]\d:[0-5]\d$/.test(b.time||''))return fail('Confira titulo, data e horario.');
     if(b.responsibleId&&b.responsibleId!==appointment.responsibleId)return fail('Para alterar o responsavel, crie um novo compromisso para a pessoa escolhida.');
     appointment.title=title;appointment.date=b.date;appointment.time=b.time;appointment.duration=Math.min(480,Math.max(15,Number(b.duration)||30));appointment.type=clean(b.type,60)||'Atendimento';appointment.notes=clean(b.notes,500);
