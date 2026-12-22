@@ -242,11 +242,11 @@ function historyForUi(data, items = []) { return items.map(item => ({ ...item, f
 function taskForUi(data, task) { return { ...task, clientName: data.clients.find(c => c.id === task.clientId)?.name || '', caseTitle: data.cases.find(c => c.id === task.caseId)?.title || '', ownerName: data.users.find(u => u.id === task.ownerId)?.name || '', createdByName: data.users.find(u => u.id === task.createdById)?.name || '' }; }
 function fullTasks(data) { return data.tasks.map(t => taskForUi(data, t)); }
 function canTransferCase(user, record) { return user.role === 'gestor' || (user.role === 'advogado' && record.responsibleId === user.id); }
-function canEditTask(data, user, task) { return user.role === 'gestor' || task.ownerId === user.id || (user.role === 'advogado' && data.cases.some(c => c.id === task.caseId && c.responsibleId === user.id)); }
-function visibleTasks(data, user) { if (user.role === 'gestor') return data.tasks; if (user.role === 'advogado') return data.tasks.filter(t => t.ownerId === user.id || data.cases.some(c => c.id === t.caseId && c.responsibleId === user.id)); return data.tasks.filter(t => t.ownerId === user.id); }
-function visibleCases(data, user) { if (user.role === 'gestor') return data.cases; if (user.role === 'advogado') return data.cases.filter(c => c.responsibleId === user.id); return data.cases.filter(c => data.tasks.some(t => t.ownerId === user.id && t.caseId === c.id)).map(c => ({ ...c, deadline: '', deadlineTime: '', deadlineStatus: 'Indisponivel' })); }
-function visibleClientIds(data, user) {
-  if (user.role !== 'estagiario') return new Set(data.clients.map(client => client.id));
+export function canEditTask(data, user, task) { return user.role === 'gestor' || task.ownerId === user.id || (user.role === 'advogado' && data.cases.some(c => c.id === task.caseId && c.responsibleId === user.id)); }
+export function visibleTasks(data, user) { if (user.role === 'gestor') return data.tasks; if (user.role === 'advogado') return data.tasks.filter(t => t.ownerId === user.id || data.cases.some(c => c.id === t.caseId && c.responsibleId === user.id)); return data.tasks.filter(t => t.ownerId === user.id); }
+export function visibleCases(data, user) { if (user.role === 'gestor') return data.cases; if (user.role === 'advogado') return data.cases.filter(c => c.responsibleId === user.id); return data.cases.filter(c => data.tasks.some(t => t.ownerId === user.id && t.caseId === c.id)).map(c => ({ ...c, deadline: '', deadlineTime: '', deadlineStatus: 'Indisponivel' })); }
+export function visibleClientIds(data, user) {
+  if (user.role === 'gestor') return new Set(data.clients.map(client => client.id));
   const ids = new Set();
   for (const task of visibleTasks(data, user)) {
     if (task.clientId) ids.add(task.clientId);
@@ -256,8 +256,8 @@ function visibleClientIds(data, user) {
   for (const caseRecord of visibleCases(data, user)) if (caseRecord.clientId) ids.add(caseRecord.clientId);
   return ids;
 }
-function canAccessCase(data, user, caseId) { return !caseId || visibleCases(data, user).some(item => item.id === caseId); }
-const managerOnly = user => user.role === 'gestor';
+export function canAccessCase(data, user, caseId) { return !caseId || visibleCases(data, user).some(item => item.id === caseId); }
+export const managerOnly = user => user.role === 'gestor';
 const roleLabel = ['gestor', 'advogado', 'estagiario'];
 
 async function handleApi(request, env) {
