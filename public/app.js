@@ -257,7 +257,7 @@ async function loadAnonymization(){
 }
 async function loadSettings(){
   const tabs=[{id:'account',label:'Conta e segurança',load:loadSecurity}];if(currentUser.role==='gestor')tabs.push({id:'team',label:'Equipe e acessos',load:loadTeam},{id:'audit',label:'Auditoria',load:loadAudit},{id:'privacy',label:'Solicitações LGPD',load:loadPrivacy},{id:'retention',label:'Retenção e preservação',load:loadRetention},{id:'anonymization',label:'Anonimização',load:loadAnonymization});
-  if(!tabs.some(t=>t.id===settingsTab))settingsTab='account';const body=await tabs.find(t=>t.id===settingsTab).load();
+  if(!tabs.some(t=>t.id===settingsTab))settingsTab='account';let body='';try{body=await tabs.find(t=>t.id===settingsTab).load();}catch(error){const retentionHelp=settingsTab==='retention'?'<p>Confira se a migração <strong>0008_retention_controls.sql</strong> foi aplicada ao D1 remoto e se o deploy mais recente terminou. Depois, atualize a página.</p>':'';body='<section class="security-alert"><strong>Esta seção não carregou</strong><p>'+esc(error.message||'O sistema não conseguiu carregar esta configuração.')+'</p>'+retentionHelp+'</section>';}
   return pageHeader('Configurações','Gerencie segurança, equipe, auditoria e privacidade do escritório.')+'<nav class="settings-tabs" aria-label="Secoes de configuracoes">'+tabs.map(t=>'<button type="button" class="settings-tab '+(settingsTab===t.id?'active':'')+'" data-settings-tab="'+t.id+'">'+t.label+'</button>').join('')+'</nav><div class="settings-content">'+body+'</div>';
 }
 async function renderPage(){

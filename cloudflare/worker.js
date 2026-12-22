@@ -576,6 +576,8 @@ export default {
       } catch(error) { console.error('Audit event could not be persisted', { path:url.pathname, message:error instanceof Error?error.message:String(error) }); }
       return response;
     } catch (error) {
+      const internalMessage=error instanceof Error?error.message:String(error);
+      if(url.pathname==='/api/privacy/retention'&&/no such table: (privacy_retention_policies|preservation_holds)/i.test(internalMessage))return fail('A migração 0008 de retenção ainda não foi aplicada ao D1 remoto. Execute npm run cf:d1:migrate:remote e aguarde o deploy antes de abrir esta seção.',503);
       if (!error?.status || error.status >= 500) console.error('Vértice API internal error', { path:url.pathname, message:error instanceof Error?error.message:String(error), stack:error instanceof Error?error.stack:undefined });
       return fail(error.status ? error.message : 'Ocorreu um erro interno. Tente novamente.', error.status || 500);
     }
