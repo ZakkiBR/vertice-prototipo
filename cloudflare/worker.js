@@ -258,6 +258,15 @@ export function visibleClientIds(data, user) {
 }
 export function canAccessCase(data, user, caseId) { return !caseId || visibleCases(data, user).some(item => item.id === caseId); }
 export const managerOnly = user => user.role === 'gestor';
+export function getRetentionReview(data, policies, activeHolds, now = new Date()) {
+  const sources={clients:['client','Cliente','name'],cases:['case','Processo','title'],tasks:['task','Tarefa','title'],documents:['document','Documento','name'],appointments:['appointment','Compromisso','title'],financial:['transaction','Lancamento financeiro','description']};
+  const held=new Set((activeHolds||[]).map(item=>item.entity_type+':'+item.entity_id)),candidates=[];let scanned=0,heldCount=0,missingDateCount=0;
+  for(const policy of policies||[]){const months=Number(policy.retentionMonths??policy.retention_months);if(!policy.enabled||!Number.isInteger(months)||months<1)continue;const source=sources[policy.category];if(!source||policy.basis==='manual')continue;const [entityType,label,displayKey]=source;
+    for(const record of data[policy.category==='financial'?'transactions':policy.category]||[]){scanned++;const rawDate=policy.basis==='created'?(record.createdAt||record.created_at):policy.basis==='closed'?(record.closedAt||record.archivedAt):policy.basis==='last_activity'?(record.lastActivityAt||record.updatedAt):'';const anchor=rawDate?new Date(rawDate):null;if(!anchor||Number.isNaN(anchor.getTime())){missingDateCount++;continue;}const cutoff=new Date(now),day=cutoff.getUTCDate();cutoff.setUTCDate(1);cutoff.setUTCMonth(cutoff.getUTCMonth()-months);const lastDay=new Date(Date.UTC(cutoff.getUTCFullYear(),cutoff.getUTCMonth()+1,0)).getUTCDate();cutoff.setUTCDate(Math.min(day,lastDay));if(anchor>cutoff)continue;const key=entityType+':'+record.id;if(held.has(key)){heldCount++;continue;}candidates.push({category:policy.category,categoryLabel:policy.category==='financial'?'Financeiro':label,entityType,id:record.id,label:clean(record[displayKey]||record.name||record.title||record.description||record.id,180),anchorDate:anchor.toISOString(),retentionMonths:months});
+    }
+  }
+  candidates.sort((a,b)=>a.anchorDate.localeCompare(b.anchorDate));return {total:candidates.length,heldCount,missingDateCount,scannedCount:scanned,candidates:candidates.slice(0,100)};
+}
 const roleLabel = ['gestor', 'advogado', 'estagiario'];
 
 async function handleApi(request, env) {
@@ -385,7 +394,8 @@ async function handleApi(request, env) {
     const definitions=[['client','Cliente','clients','name'],['case','Processo','cases','title'],['task','Tarefa','tasks','title'],['document','Documento','documents','name'],['appointment','Compromisso','appointments','title'],['transaction','Lancamento financeiro','transactions','description']];
     const holdCandidates=definitions.flatMap(([entityType,label,source,key])=>(data[source]||[]).map(record=>({entityType,id:record.id,label:clean(record[key]||record.name||record.title||record.description||record.id,180),typeLabel:label})));
     const googleRows=await DB.prepare('SELECT user_id,event_id,title FROM google_calendar_events WHERE status != ?').bind('cancelled').all();for(const row of googleRows.results||[])holdCandidates.push({entityType:'appointment',id:'google-'+row.event_id,label:clean(row.title||row.event_id,180),typeLabel:'Compromisso Google'});
-    return json({policies,holds,holdCandidates});
+    const activeHoldRows=await DB.prepare('SELECT entity_type,entity_id FROM preservation_holds WHERE released_at IS NULL').all();const review=getRetentionReview(data,policies,activeHoldRows.results||[]);
+    return json({policies,holds,holdCandidates,review});
   }
   const retentionPolicyMatch=route.match(/^\/api\/privacy\/retention\/([\w-]+)$/);
   if(retentionPolicyMatch&&method==='PATCH'){

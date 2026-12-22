@@ -73,3 +73,26 @@ test('verificação mantém compatibilidade com eventos anteriores à descriçã
   const event_hash = createHash('sha256').update(JSON.stringify(legacy)).digest('hex');
   assert.equal(await auditEventHashMatches({ ...legacy, description: '', event_hash }), true);
 });
+
+test('revisão de retenção lista apenas registros vencidos sem preservação', async () => {
+  const { getRetentionReview } = await helpersPromise;
+  const data = { clients: [
+    { id: 'old-open', name: 'Registro antigo liberado', createdAt: '2024-01-15T12:00:00.000Z' },
+    { id: 'old-held', name: 'Registro antigo preservado', createdAt: '2024-01-15T12:00:00.000Z' },
+    { id: 'recent', name: 'Registro recente', createdAt: '2024-08-15T12:00:00.000Z' }
+  ] };
+  const policies = [{ category: 'clients', enabled: true, retentionMonths: 12, basis: 'created' }];
+  const holds = [{ entity_type: 'client', entity_id: 'old-held' }];
+  const result = getRetentionReview(data, policies, holds, new Date('2025-02-28T12:00:00.000Z'));
+  assert.equal(result.total, 1);
+  assert.equal(result.heldCount, 1);
+  assert.equal(result.candidates[0].id, 'old-open');
+});
+
+test('revisão de retenção não recomenda exclusão automática nem trata revisão manual como vencida', async () => {
+  const { getRetentionReview } = await helpersPromise;
+  const data = { clients: [{ id: 'old', name: 'Registro antigo', createdAt: '2020-01-01T00:00:00.000Z' }] };
+  const result = getRetentionReview(data, [{ category: 'clients', enabled: true, retentionMonths: 12, basis: 'manual' }], [], new Date('2026-12-22T12:00:00.000Z'));
+  assert.equal(result.total, 0);
+  assert.deepEqual(result.candidates, []);
+});
