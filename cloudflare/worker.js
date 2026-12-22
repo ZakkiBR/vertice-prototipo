@@ -365,6 +365,36 @@ async function handleApi(request, env) {
     if(!managerOnly(user))return fail('Apenas a gestao pode consultar solicitacoes de titulares.',403);
     const rows=await DB.prepare('SELECT * FROM privacy_requests ORDER BY received_at DESC LIMIT 300').all();return json({requests:(rows.results||[]).map(row=>({...row,history:JSON.parse(row.history_json||'[]')}))});
   }
+  if(route==='/api/privacy/retention'&&method==='GET'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode consultar a retencao de dados.',403);
+    const categories=[['clients','Clientes'],['cases','Processos'],['tasks','Tarefas'],['documents','Documentos'],['appointments','Agenda'],['financial','Financeiro']];
+    const stored=await DB.prepare('SELECT category,retention_months,basis,enabled,updated_at,updated_by_id FROM privacy_retention_policies').all();
+    const policyMap=new Map((stored.results||[]).map(row=>[row.category,row]));
+    const policies=categories.map(([category,label])=>{const row=policyMap.get(category);return {category,label,retentionMonths:row?.retention_months??null,basis:row?.basis||'manual',enabled:!!row?.enabled,updatedAt:row?.updated_at||null,updatedById:row?.updated_by_id||null};});
+    const holdRows=await DB.prepare('SELECT id,entity_type,entity_id,record_label,reason,created_at,created_by_id,released_at,released_by_id,release_note FROM preservation_holds ORDER BY created_at DESC LIMIT 500').all();
+    const names=new Map(data.users.map(item=>[item.id,item.name]));
+    const holds=(holdRows.results||[]).map(row=>({...row,created_by_name:names.get(row.created_by_id)||'Conta desativada',released_by_name:names.get(row.released_by_id)||''}));
+    const definitions=[['client','Cliente','clients','name'],['case','Processo','cases','title'],['task','Tarefa','tasks','title'],['document','Documento','documents','name'],['appointment','Compromisso','appointments','title'],['transaction','Lancamento financeiro','transactions','description']];
+    const holdCandidates=definitions.flatMap(([entityType,label,source,key])=>(data[source]||[]).map(record=>({entityType,id:record.id,label:clean(record[key]||record.name||record.title||record.description||record.id,180),typeLabel:label})));
+    return json({policies,holds,holdCandidates});
+  }
+  const retentionPolicyMatch=route.match(/^\/api\/privacy\/retention\/([\w-]+)$/);
+  if(retentionPolicyMatch&&method==='PATCH'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode alterar regras de retencao.',403);
+    const categories=['clients','cases','tasks','documents','appointments','financial'],bases=['created','closed','last_activity','manual'],category=retentionPolicyMatch[1];
+    if(!categories.includes(category))return fail('Categoria de dados invalida.');const b=await reqBody(),enabled=b.enabled===true||b.enabled==='true',months=b.retentionMonths===''||b.retentionMonths==null?null:Number(b.retentionMonths),basis=String(b.basis||'manual');
+    if(!bases.includes(basis))return fail('Selecione uma referencia valida.');if(enabled&&(!Number.isInteger(months)||months<1||months>240))return fail('Informe um periodo entre 1 e 240 meses, ou desative a regra.');
+    const now=new Date().toISOString();await DB.prepare('INSERT INTO privacy_retention_policies (category,retention_months,basis,enabled,updated_at,updated_by_id) VALUES (?,?,?,?,?,?) ON CONFLICT(category) DO UPDATE SET retention_months=excluded.retention_months,basis=excluded.basis,enabled=excluded.enabled,updated_at=excluded.updated_at,updated_by_id=excluded.updated_by_id').bind(category,months,basis,enabled?1:0,now,user.id).run();return json({ok:true});
+  }
+  if(route==='/api/privacy/holds'&&method==='POST'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode registrar preservacoes.',403);const b=await reqBody(),types={client:['clients','Cliente','name'],case:['cases','Processo','title'],task:['tasks','Tarefa','title'],document:['documents','Documento','name'],appointment:['appointments','Compromisso','title'],transaction:['transactions','Lancamento financeiro','description']},definition=types[b.entityType];
+    if(!definition)return fail('Selecione um tipo de registro valido.');const [source,label,key]=definition,record=(data[source]||[]).find(item=>item.id===b.entityId);if(!record)return fail('Registro nao encontrado.',404);const reason=clean(b.reason,1000);if(reason.length<5)return fail('Explique o motivo da preservacao.');
+    const holdId=id(),now=new Date().toISOString(),recordLabel=clean(record[key]||record.name||record.title||record.id,180);await DB.prepare('INSERT INTO preservation_holds (id,entity_type,entity_id,record_label,reason,created_at,created_by_id,released_at,released_by_id,release_note) VALUES (?,?,?,?,?,?,?,NULL,NULL,\'\')').bind(holdId,b.entityType,record.id,recordLabel,reason,now,user.id).run();return json({ok:true,id:holdId},201);
+  }
+  const holdReleaseMatch=route.match(/^\/api\/privacy\/holds\/([A-Fa-f0-9-]+)\/release$/);
+  if(holdReleaseMatch&&method==='PATCH'){
+    if(!managerOnly(user))return fail('Apenas a gestao pode encerrar uma preservacao.',403);const b=await reqBody(),note=clean(b.releaseNote,1000);if(note.length<5)return fail('Registre o motivo para encerrar a preservacao.');const hold=await DB.prepare('SELECT id,released_at FROM preservation_holds WHERE id=?').bind(holdReleaseMatch[1]).first();if(!hold)return fail('Preservacao nao encontrada.',404);if(hold.released_at)return fail('Esta preservacao ja foi encerrada.',409);await DB.prepare('UPDATE preservation_holds SET released_at=?,released_by_id=?,release_note=? WHERE id=?').bind(new Date().toISOString(),user.id,note,hold.id).run();return json({ok:true});
+  }
   if(route==='/api/privacy/requests'&&method==='POST'){
     if(!managerOnly(user))return fail('Apenas a gestao pode registrar solicitacoes.',403);
     const b=await reqBody(),client=b.clientId?data.clients.find(item=>item.id===b.clientId):null;if(b.clientId&&!client)return fail('Cliente nao encontrado.',404);
@@ -534,7 +564,7 @@ export default {
     try {
       let actorUserId=null,beforeState=null;
       try { const sessionToken=parseCookies(request.headers.get('cookie')||'').vertice_session;if(sessionToken){const current=await env.DB.prepare('SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?').bind(await sha256(sessionToken),Date.now()).first();actorUserId=current?.user_id||null;} } catch {}
-      if(actorUserId&&((['POST','PUT','PATCH','DELETE'].includes(request.method)&&/^\/api\/(tasks|cases|clients|appointments|documents|finance|users)(\/|$)/.test(url.pathname))||url.pathname.startsWith('/api/privacy/export/'))){try{beforeState=await loadState(env.DB);}catch{}}
+      if(actorUserId&&((['POST','PUT','PATCH','DELETE'].includes(request.method)&&(/^\/api\/(tasks|cases|clients|appointments|documents|finance|users)(\/|$)/.test(url.pathname)||url.pathname.startsWith('/api/privacy/'))))){try{beforeState=await loadState(env.DB);}catch{}}
       const response=await handleApi(request, env);
       try {
         let resultBody=null;if(request.method!=='GET')resultBody=await response.clone().json().catch(()=>null);else if(url.pathname.startsWith('/api/privacy/export/'))resultBody=await response.clone().json().catch(()=>null);
