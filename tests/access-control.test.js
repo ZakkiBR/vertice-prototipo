@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const helpersPromise = fs.readFile(path.join(__dirname, '..', 'cloudflare', 'worker.js'), 'utf8')
   .then(source => import('data:text/javascript;base64,' + Buffer.from(source).toString('base64')));
 
@@ -56,4 +57,19 @@ test('edição de tarefas respeita o papel e o vínculo', async () => {
   assert.equal(canEditTask(fixture, lawyerA, fixture.tasks[3]), false);
   assert.equal(canEditTask(fixture, internA, fixture.tasks[0]), true);
   assert.equal(canEditTask(fixture, internA, fixture.tasks[1]), false);
+});
+
+test('verificação da auditoria reconhece hashes válidos e sinaliza conteúdo alterado', async () => {
+  const { auditEventHashMatches } = await helpersPromise;
+  const row = { id: 'event-1', actor_user_id: 'manager', action: 'CREATE', resource: '/api/tasks', entity_id: 'task-a', description: 'Tarefa criada.', occurred_at: '2026-12-22T12:00:00.000Z', source_ip: '127.0.0.1', user_agent: 'test', outcome: 201 };
+  row.event_hash = createHash('sha256').update(JSON.stringify(row)).digest('hex');
+  assert.equal(await auditEventHashMatches(row), true);
+  assert.equal(await auditEventHashMatches({ ...row, description: 'Texto alterado.' }), false);
+});
+
+test('verificação mantém compatibilidade com eventos anteriores à descrição', async () => {
+  const { auditEventHashMatches } = await helpersPromise;
+  const legacy = { id: 'event-old', actor_user_id: null, action: 'LOGIN', resource: '/api/login', entity_id: null, occurred_at: '2026-12-01T08:00:00.000Z', source_ip: '', user_agent: '', outcome: 200 };
+  const event_hash = createHash('sha256').update(JSON.stringify(legacy)).digest('hex');
+  assert.equal(await auditEventHashMatches({ ...legacy, description: '', event_hash }), true);
 });

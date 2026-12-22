@@ -361,6 +361,13 @@ async function handleApi(request, env) {
     const rows=before?await DB.prepare('SELECT id,actor_user_id,action,resource,entity_id,description,occurred_at,source_ip,user_agent,outcome,event_hash FROM audit_logs WHERE occurred_at < ? ORDER BY occurred_at DESC LIMIT ?').bind(before,limit).all():await DB.prepare('SELECT id,actor_user_id,action,resource,entity_id,description,occurred_at,source_ip,user_agent,outcome,event_hash FROM audit_logs ORDER BY occurred_at DESC LIMIT ?').bind(limit).all();
     const names=new Map(data.users.map(item=>[item.id,item.name]));return json({events:(rows.results||[]).map(row=>({record_label:auditRecordLabel(row.action,row.resource),description:row.description||auditDescriptionText(row.action,row.resource,row.outcome,''),actor_name:names.get(row.actor_user_id)||'Acesso sem sessao',occurred_at:row.occurred_at,completed:row.outcome>=200&&row.outcome<400}))});
   }
+  if(route==='/api/audit-logs/integrity'&&method==='GET'){
+    if(!managerOnly(user))return fail('Apenas uma pessoa gestora pode verificar a integridade da auditoria.',403);
+    const limit=Math.max(1,Math.min(2000,Number(url.searchParams.get('limit'))||500));
+    const rows=await DB.prepare('SELECT id,actor_user_id,action,resource,entity_id,description,occurred_at,source_ip,user_agent,outcome,event_hash FROM audit_logs ORDER BY occurred_at DESC LIMIT ?').bind(limit).all();
+    const checked=rows.results||[],invalid=[];for(const row of checked)if(!await auditEventHashMatches(row))invalid.push({label:auditRecordLabel(row.action,row.resource),occurredAt:row.occurred_at});
+    return json({checked:checked.length,valid:invalid.length===0,invalidCount:invalid.length,invalid:invalid.slice(0,30),checkedAt:new Date().toISOString(),warning:'A verificacao recalcula os hashes dos eventos selecionados. Ela sinaliza alteracoes no conteudo, mas nao prova que nao houve remocao ou alteracao por administradores da infraestrutura.'});
+  }
 
   if(route==='/api/privacy/requests'&&method==='GET'){
     if(!managerOnly(user))return fail('Apenas a gestao pode consultar solicitacoes de titulares.',403);
@@ -527,6 +534,12 @@ async function handleApi(request, env) {
 }
 
 async function sha256(value) { return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))); }
+export async function auditEventHashMatches(row) {
+  const current={id:row.id,actor_user_id:row.actor_user_id||null,action:row.action,resource:row.resource,entity_id:row.entity_id||null,description:row.description||'',occurred_at:row.occurred_at,source_ip:row.source_ip||'',user_agent:row.user_agent||'',outcome:Number(row.outcome)||0};
+  if(await sha256(JSON.stringify(current))===row.event_hash)return true;
+  const legacy={id:current.id,actor_user_id:current.actor_user_id,action:current.action,resource:current.resource,entity_id:current.entity_id,occurred_at:current.occurred_at,source_ip:current.source_ip,user_agent:current.user_agent,outcome:current.outcome};
+  return await sha256(JSON.stringify(legacy))===row.event_hash;
+}
 async function recordAuditEvent(DB, event) {
   const row={id:id(),actor_user_id:event.actorUserId||null,action:event.action,resource:event.resource,entity_id:event.entityId||null,description:clean(event.description,1200),occurred_at:new Date().toISOString(),source_ip:clean(event.ip,80),user_agent:clean(event.userAgent,300),outcome:Number(event.outcome)||0};
   row.event_hash=await sha256(JSON.stringify(row));
