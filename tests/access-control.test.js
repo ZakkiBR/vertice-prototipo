@@ -96,3 +96,12 @@ test('revisão de retenção não recomenda exclusão automática nem trata revi
   assert.equal(result.total, 0);
   assert.deepEqual(result.candidates, []);
 });
+
+test('pedido de acesso só pode ser marcado como atendido após conferência de identidade', async () => {
+  const { privacyRequestCanBeCompleted } = await helpersPromise;
+  assert.equal(privacyRequestCanBeCompleted('Atendida', false), false);
+  assert.equal(privacyRequestCanBeCompleted('Parcialmente atendida', 0), false);
+  assert.equal(privacyRequestCanBeCompleted('Atendida', true), true);
+  assert.equal(privacyRequestCanBeCompleted('Em analise', false), true);
+  assert.equal(privacyRequestCanBeCompleted('Indeferida', false), true);
+});
